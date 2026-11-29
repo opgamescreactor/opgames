@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useMemo, Suspense, lazy } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, Suspense, lazy } from 'react';
 import { Header, REQUEST_GAME_URL } from './components/Header';
 import { HeroBanner } from './components/HeroBanner';
 import { GameCard } from './components/GameCard';
@@ -18,10 +18,20 @@ import { NotificationProvider } from './context/NotificationContext';
 import { CallProvider } from './context/CallContext';
 import { CallOverlay } from './components/CallOverlay';
 import { InviteModal } from './components/InviteModal';
+import { AdminPanelModal } from './components/AdminPanelModal';
 import { useGamesStore } from './services/gamesStore';
 import { useSiteSettingsStore } from './services/siteSettingsStore';
 import { useThemeStore } from './services/themeStore';
 import { useAuth } from './context/AuthContext';
+import {
+  DailyMissionDef,
+  DailyMissionsState,
+  applyMissionActivity,
+  claimAllClearBonus,
+  claimDailyMissionReward,
+  extractMissionsFromSaves,
+  persistMissionsState
+} from './services/missionsService';
 import { Game } from './types/game';
 import { triggerPanic } from './data/cloakPresets';
 
@@ -35,7 +45,6 @@ const MusicView = lazy(() => import('./components/MusicView').then(m => ({ defau
 const ChessView = lazy(() => import('./components/ChessView').then(m => ({ default: m.ChessView })));
 const MultiplayerArcadeView = lazy(() => import('./components/MultiplayerArcadeView').then(m => ({ default: m.MultiplayerArcadeView })));
 const LeaderboardView = lazy(() => import('./components/LeaderboardView').then(m => ({ default: m.LeaderboardView })));
-const AdminPanelModal = lazy(() => import('./components/AdminPanelModal').then(m => ({ default: m.AdminPanelModal })));
 import { GameAuthGate } from './components/GameAuthGate';
 import { Heart, Gamepad2, ExternalLink, RotateCcw, Search, Sparkles, Flame, Globe, Bot, X, Shuffle, Lock, LogIn, ShieldAlert, LogOut } from 'lucide-react';
 
@@ -170,7 +179,51 @@ export default function App() {
     updateCustomTheme, 
     resetCustomTheme 
   } = useThemeStore();
-  const { user, isSignedIn, isAuthReady, isBanned, banRecord, logout } = useAuth();
+  const { user, profile, saves, isSignedIn, isAuthReady, isBanned, banRecord, logout } = useAuth();
+  const activeMissionUid = user?.uid || profile?.userId || 'guest';
+  const [missionsState, setMissionsState] = useState<DailyMissionsState>(() =>
+    extractMissionsFromSaves(saves, activeMissionUid)
+  );
+
+  useEffect(() => {
+    setMissionsState(extractMissionsFromSaves(saves, activeMissionUid));
+  }, [saves, activeMissionUid]);
+
+  const recordMissionProgress = useCallback(
+    (activity: { kind: 'game' | 'chess' | 'rooms'; game?: Game }) => {
+      setMissionsState((prev) => {
+        const { nextState, updated } = applyMissionActivity(prev, activity);
+        if (updated) {
+          void persistMissionsState(activeMissionUid, nextState);
+        }
+        return nextState;
+      });
+    },
+    [activeMissionUid]
+  );
+
+  const handleClaimMission = useCallback(
+    (missionId: string) => {
+      setMissionsState((prev) => {
+        const { nextState, claimed } = claimDailyMissionReward(prev, missionId);
+        if (claimed) {
+          void persistMissionsState(activeMissionUid, nextState);
+        }
+        return nextState;
+      });
+    },
+    [activeMissionUid]
+  );
+
+  const handleClaimAllClearBonus = useCallback(() => {
+    setMissionsState((prev) => {
+      const { nextState, claimed } = claimAllClearBonus(prev);
+      if (claimed) {
+        void persistMissionsState(activeMissionUid, nextState);
+      }
+      return nextState;
+    });
+  }, [activeMissionUid]);
 
   // Root background and theme variables setup
   useEffect(() => {
@@ -399,6 +452,10 @@ export default function App() {
     if (space !== 'games') {
       setSelectedGame(null);
     }
+
+    if (isSignedIn && (space === 'chess' || space === 'rooms')) {
+      recordMissionProgress({ kind: space });
+    }
   };
 
   const handleSelectTab = (tabId: string) => {
@@ -458,10 +515,11 @@ export default function App() {
       setIsGameAuthModalOpen(false);
       setSelectedGame(gameToLaunch);
       recordPlay(gameToLaunch.id);
+      recordMissionProgress({ kind: 'game', game: gameToLaunch });
       handleSelectSpace('games');
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
-  }, [isSignedIn, pendingAuthGame]);
+  }, [isSignedIn, pendingAuthGame, recordMissionProgress]);
 
   useEffect(() => {
     if (isAuthReady && !isSignedIn) {
@@ -477,8 +535,21 @@ export default function App() {
     }
     setSelectedGame(game);
     recordPlay(game.id);
+    recordMissionProgress({ kind: 'game', game });
     handleSelectSpace('games');
     window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleLaunchMissionTarget = (mission: DailyMissionDef) => {
+    if (mission.targetSpace === 'chess' || mission.targetSpace === 'rooms') {
+      handleSelectSpace(mission.targetSpace);
+      return;
+    }
+    if (mission.targetCategory) {
+      setSelectedCategory(mission.targetCategory);
+    }
+    setSearchTerm('');
+    handleSelectSpace('games');
   };
 
   // Filtered games
@@ -620,6 +691,10 @@ export default function App() {
           }}
           onOpenThemeModal={() => setIsThemeModalOpen(true)}
           activeTheme={activeTheme}
+          missionsState={missionsState}
+          onClaimMission={handleClaimMission}
+          onClaimAllClearBonus={handleClaimAllClearBonus}
+          onLaunchMissionTarget={handleLaunchMissionTarget}
         />
       );
     }
@@ -1174,13 +1249,11 @@ export default function App() {
 
       {/* Admin Moderation Console Modal */}
       {isAdminModalOpen && (
-        <Suspense fallback={null}>
-          <AdminPanelModal
-            isOpen={isAdminModalOpen}
-            onClose={() => setIsAdminModalOpen(false)}
-            activeTheme={activeTheme}
-          />
-        </Suspense>
+        <AdminPanelModal
+          isOpen={isAdminModalOpen}
+          onClose={() => setIsAdminModalOpen(false)}
+          activeTheme={activeTheme}
+        />
       )}
 
       {/* Sign-In Required Modal when trying to play a game while signed out */}

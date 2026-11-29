@@ -17,6 +17,8 @@ import { Game } from '../types/game';
 import { resolveAssetUrl } from '../services/gamesStore';
 import { ThemeConfig } from '../services/themeStore';
 import { HomeParticleCanvas } from './HomeParticleCanvas';
+import { DailyMissions } from './DailyMissions';
+import { DailyMissionDef, DailyMissionsState } from '../services/missionsService';
 
 interface HomeDashboardProps {
   onNavigateTab: (tab: 'home' | 'games' | 'apps' | 'music' | 'chess' | 'rooms' | 'leaderboard' | 'tools' | 'saved') => void;
@@ -26,6 +28,10 @@ interface HomeDashboardProps {
   onSearchSubmit: (query: string) => void;
   onOpenThemeModal?: () => void;
   activeTheme?: ThemeConfig;
+  missionsState: DailyMissionsState;
+  onClaimMission: (missionId: string) => void;
+  onClaimAllClearBonus: () => void;
+  onLaunchMissionTarget: (mission: DailyMissionDef) => void;
 }
 
 export const HomeDashboard: React.FC<HomeDashboardProps> = ({
@@ -35,7 +41,11 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   trendingGames,
   onSearchSubmit,
   onOpenThemeModal,
-  activeTheme
+  activeTheme,
+  missionsState,
+  onClaimMission,
+  onClaimAllClearBonus,
+  onLaunchMissionTarget
 }) => {
   const [currentTime, setCurrentTime] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
@@ -293,6 +303,15 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
             <span className="text-[10px] text-slate-400">Custom Studio</span>
           </button>
         </div>
+
+        {/* Daily Missions & Badges Widget */}
+        <DailyMissions
+          missionsState={missionsState}
+          onClaimMission={onClaimMission}
+          onClaimAllClearBonus={onClaimAllClearBonus}
+          onLaunchMissionTarget={onLaunchMissionTarget}
+          activeTheme={activeTheme}
+        />
 
         {/* Spotlight Game & Trending Games Row */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
