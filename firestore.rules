@@ -26,6 +26,8 @@ service cloud.firestore {
 
     function isAdmin() {
       return isSignedIn() &&
+        'email' in request.auth.token &&
+        'email_verified' in request.auth.token &&
         request.auth.token.email == 'owenpan88@gmail.com' &&
         request.auth.token.email_verified == true;
     }
@@ -33,7 +35,7 @@ service cloud.firestore {
     function isNotBanned() {
       return isAdmin() ||
         !exists(/databases/$(database)/documents/bannedUsers/$(request.auth.uid)) ||
-        get(/databases/$(database)/documents/bannedUsers/$(request.auth.uid)).data.active != true;
+        get(/databases/$(database)/documents/bannedUsers/$(request.auth.uid)).data.get('active', false) != true;
     }
 
     function isValidBannedUser(data) {

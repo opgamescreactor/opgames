@@ -649,8 +649,12 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
     shouldPreferLocalWs() ? 'ws' : 'firestore'
   );
   const pendingAuthActionRef = useRef<
-    { kind: 'create' } | { kind: 'join'; code: string } | null
+    | { kind: 'create' }
+    | { kind: 'join'; code: string }
+    | { kind: 'invite'; target: { uid: string; name: string } }
+    | null
   >(null);
+  const forcePopupOnRetryRef = useRef(false);
   const timeoutClaimedPlyRef = useRef<number>(-1);
   const lastOnlineHistoryLenRef = useRef<number>(0);
   const lastOnlineRoomRef = useRef<string | null>(null);
@@ -1089,6 +1093,7 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
         timeControlId
       });
       pendingAuthActionRef.current = null;
+      forcePopupOnRetryRef.current = false;
       startFirestoreRoomSubscription(code, uid);
     } catch (err) {
       setWsStatus('disconnected');
@@ -1133,6 +1138,7 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
           playerName: playerName.trim() || 'Player'
         });
         pendingAuthActionRef.current = null;
+        forcePopupOnRetryRef.current = false;
         applyOnlineRoomSync(payload);
         startFirestoreRoomSubscription(code, uid);
       } catch (err) {
@@ -1362,15 +1368,21 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
   const handleGoogleSignInForOnline = async () => {
     setOnlineSigningIn(true);
     setOnlineError(null);
+    const shouldForcePopup = forcePopupOnRetryRef.current;
     try {
-      await signInGoogleForChess();
+      await signInGoogleForChess(shouldForcePopup);
       setOnlineAuthNeeded(false);
       const pending = pendingAuthActionRef.current;
       pendingAuthActionRef.current = null;
+      forcePopupOnRetryRef.current = true;
       if (pending?.kind === 'create') {
         await createOnlineViaFirestore();
       } else if (pending?.kind === 'join') {
         await joinOnlineViaFirestore(pending.code);
+      } else if (pending?.kind === 'invite') {
+        await handleInviteFriendToChess(pending.target);
+      } else {
+        forcePopupOnRetryRef.current = false;
       }
     } catch (err) {
       setOnlineError(
@@ -1446,6 +1458,8 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
     setOnlineTimeControlId(null);
     setOnlinePlayers({ w: null, b: null });
     setOnlineRematchVotes([]);
+    pendingAuthActionRef.current = null;
+    forcePopupOnRetryRef.current = false;
     setOnlineError(null);
     setOnlineAuthNeeded(false);
     setWsStatus('disconnected');
@@ -1640,6 +1654,8 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
         startFirestoreRoomSubscription(newlyCreatedRoom.code, newlyCreatedRoom.uid);
       }
 
+      pendingAuthActionRef.current = null;
+      forcePopupOnRetryRef.current = false;
       setInvitedFriendUids(prev => {
         const next = new Set(prev);
         next.add(target.uid);
@@ -1653,10 +1669,12 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
         setWsStatus('disconnected');
       }
       if (err instanceof ChessAuthRequiredError) {
+        pendingAuthActionRef.current = { kind: 'invite', target };
         setOnlineAuthNeeded(true);
         setOnlineError(err.message);
       } else {
         if (isFirestorePermissionError(err)) {
+          pendingAuthActionRef.current = { kind: 'invite', target };
           setOnlineAuthNeeded(true);
         }
         const friendly = formatFriendlyFirestoreError(

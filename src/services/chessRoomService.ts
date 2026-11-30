@@ -11,6 +11,7 @@ import {
 import { signInAnonymously, signInWithPopup } from 'firebase/auth';
 import {
   auth,
+  backupFirebaseAuthSession,
   db,
   ensureAuthPersistence,
   formatFriendlyFirestoreError,
@@ -447,29 +448,52 @@ function isPermissionDeniedError(err: unknown): boolean {
   );
 }
 
+async function verifyCurrentChessUserToken(): Promise<string | null> {
+  const current = auth.currentUser;
+  if (!current?.uid) return null;
+  try {
+    await current.getIdToken();
+    return current.uid;
+  } catch {
+    try {
+      await current.getIdToken(true);
+      return current.uid;
+    } catch {
+      return null;
+    }
+  }
+}
+
 export async function ensureChessFirebaseUid(): Promise<string> {
-  if (auth.currentUser?.uid) {
-    return auth.currentUser.uid;
+  const existingUid = await verifyCurrentChessUserToken();
+  if (existingUid) {
+    return existingUid;
   }
   await waitForAuthReady();
-  if (auth.currentUser?.uid) {
-    return auth.currentUser.uid;
+  const readyUid = await verifyCurrentChessUserToken();
+  if (readyUid) {
+    return readyUid;
   }
   try {
     await ensureAuthPersistence();
-    if (auth.currentUser?.uid) {
-      return auth.currentUser.uid;
+    const persistedUid = await verifyCurrentChessUserToken();
+    if (persistedUid) {
+      return persistedUid;
     }
-    const cred = await signInAnonymously(auth);
-    if (cred.user?.uid) {
-      markRememberedLogin({
-        uid: cred.user.uid,
-        displayName: cred.user.displayName,
-        email: cred.user.email,
-        photoURL: cred.user.photoURL,
-        isAnonymous: true
-      });
-      return cred.user.uid;
+    // Only fall back to anonymous sign-in if there is no stale Google session waiting to re-auth
+    if (!auth.currentUser) {
+      const cred = await signInAnonymously(auth);
+      if (cred.user?.uid) {
+        markRememberedLogin({
+          uid: cred.user.uid,
+          displayName: cred.user.displayName,
+          email: cred.user.email,
+          photoURL: cred.user.photoURL,
+          isAnonymous: true
+        });
+        void backupFirebaseAuthSession();
+        return cred.user.uid;
+      }
     }
   } catch {
     // Anonymous Auth may be disabled in Firebase Console; fall through to prompt Google Sign-In
@@ -479,12 +503,17 @@ export async function ensureChessFirebaseUid(): Promise<string> {
   );
 }
 
-export async function signInGoogleForChess(): Promise<string> {
+export async function signInGoogleForChess(forcePopup = false): Promise<string> {
   try {
     await ensureAuthPersistence();
-    if (auth.currentUser && !auth.currentUser.isAnonymous) {
-      await auth.currentUser.getIdToken(true).catch(() => {});
-      return auth.currentUser.uid;
+    if (!forcePopup && auth.currentUser && !auth.currentUser.isAnonymous) {
+      try {
+        await auth.currentUser.getIdToken(true);
+        void backupFirebaseAuthSession();
+        return auth.currentUser.uid;
+      } catch {
+        // Token refresh failed; fall through to fresh Google sign-in popup
+      }
     }
     const cred = await signInWithPopup(auth, googleProvider);
     markRememberedLogin({
@@ -494,6 +523,7 @@ export async function signInGoogleForChess(): Promise<string> {
       photoURL: cred.user.photoURL,
       isAnonymous: false
     });
+    void backupFirebaseAuthSession();
     return cred.user.uid;
   } catch (err: unknown) {
     const code = (err as { code?: string })?.code || '';
@@ -571,6 +601,8 @@ export async function createFirestoreChessRoom(params: {
     moveCount: 0
   });
 
+  let didRefreshToken = false;
+
   for (let attempt = 0; attempt < 8; attempt++) {
     const code = generateCandidateRoomCode();
     const roomRef = doc(db, CHESS_ROOMS_COLLECTION, code);
@@ -582,9 +614,24 @@ export async function createFirestoreChessRoom(params: {
       exists = snap.exists();
     } catch (err) {
       if (isPermissionDeniedError(err)) {
-        handleFirestoreError(err, OperationType.GET, path);
+        if (!didRefreshToken && auth.currentUser) {
+          didRefreshToken = true;
+          try {
+            await auth.currentUser.getIdToken(true);
+            const retrySnap = await getDoc(roomRef);
+            exists = retrySnap.exists();
+          } catch (retryErr) {
+            if (isPermissionDeniedError(retryErr)) {
+              handleFirestoreError(retryErr, OperationType.GET, path);
+            }
+            throw retryErr;
+          }
+        } else {
+          handleFirestoreError(err, OperationType.GET, path);
+        }
+      } else {
+        throw err;
       }
-      throw err;
     }
 
     if (exists) continue;
@@ -618,6 +665,19 @@ export async function createFirestoreChessRoom(params: {
       return { code, uid };
     } catch (err) {
       if (isPermissionDeniedError(err)) {
+        if (!didRefreshToken && auth.currentUser) {
+          didRefreshToken = true;
+          try {
+            await auth.currentUser.getIdToken(true);
+            await setDoc(roomRef, payload);
+            return { code, uid };
+          } catch (retryErr) {
+            if (isPermissionDeniedError(retryErr)) {
+              handleFirestoreError(retryErr, OperationType.CREATE, path);
+            }
+            throw retryErr;
+          }
+        }
         handleFirestoreError(err, OperationType.CREATE, path);
       }
       throw err;
@@ -644,7 +704,7 @@ export async function joinFirestoreChessRoom(params: {
   const roomRef = doc(db, CHESS_ROOMS_COLLECTION, cleanCode);
   const path = `${CHESS_ROOMS_COLLECTION}/${cleanCode}`;
 
-  try {
+  const executeJoinTransaction = async () => {
     const finalDoc = await runTransaction(db, async (tx) => {
       const snap = await tx.get(roomRef);
       if (!snap.exists()) {
@@ -746,8 +806,23 @@ export async function joinFirestoreChessRoom(params: {
       uid,
       payload: roomDocToViewPayload(finalDoc, uid, safePlayerId)
     };
+  };
+
+  try {
+    return await executeJoinTransaction();
   } catch (err) {
     if (isPermissionDeniedError(err)) {
+      if (auth.currentUser) {
+        try {
+          await auth.currentUser.getIdToken(true);
+          return await executeJoinTransaction();
+        } catch (retryErr) {
+          if (isPermissionDeniedError(retryErr)) {
+            handleFirestoreError(retryErr, OperationType.UPDATE, path);
+          }
+          throw retryErr;
+        }
+      }
       handleFirestoreError(err, OperationType.UPDATE, path);
     }
     throw err;

@@ -18,10 +18,10 @@ import { useAuth } from '../context/AuthContext';
 import { useNotifications } from '../context/NotificationContext';
 import { ThemeConfig, THEMES } from '../services/themeStore';
 import { AVATAR_PRESETS } from '../services/cloudSaveService';
-import { auth, formatFriendlyFirestoreError } from '../services/firebase';
+import { auth, formatFriendlyFirestoreError, isFirestorePermissionError } from '../services/firebase';
 import { ARCADE_GAMES, ArcadeGameMeta, ArcadeGameType, getArcadeGameMeta } from '../utils/arcadeEngines';
-import { createFirestoreChessRoom } from '../services/chessRoomService';
-import { createFirestoreArcadeRoom } from '../services/arcadeRoomService';
+import { createFirestoreChessRoom, signInGoogleForChess } from '../services/chessRoomService';
+import { createFirestoreArcadeRoom, signInGoogleForArcade } from '../services/arcadeRoomService';
 import { cancelGameInvite, GameInvite, InviteGameKind, InviteGameType, sendGameInvite } from '../services/inviteService';
 import { createChatMessageId, deriveFriendCode, isProfileOnlineNow, sendDirectMessage } from '../services/chatService';
 
@@ -90,7 +90,14 @@ export const InviteModal: React.FC<InviteModalProps> = ({
   const [reuseActiveRoom, setReuseActiveRoom] = useState(true);
   const [sendingToUid, setSendingToUid] = useState<string | null>(null);
   const [cancellingInviteId, setCancellingInviteId] = useState<string | null>(null);
-  const [feedback, setFeedback] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
+  const [isRefreshingAuth, setIsRefreshingAuth] = useState(false);
+  const [forcePopupNext, setForcePopupNext] = useState(false);
+  const [feedback, setFeedback] = useState<{
+    kind: 'success' | 'error';
+    text: string;
+    authNeeded?: boolean;
+    retryTarget?: InviteRecipient;
+  } | null>(null);
 
   const myUid = auth.currentUser?.uid || user?.uid || '';
   const isFirebaseAuthenticated = Boolean(isSignedIn && myUid && auth.currentUser?.uid === myUid);
@@ -273,6 +280,7 @@ export const InviteModal: React.FC<InviteModalProps> = ({
         clientMessageId: createChatMessageId()
       }).catch(() => {});
 
+      setForcePopupNext(false);
       setFeedback({
         kind: 'success',
         text: `Invited ${recipient.displayName} to ${selectedGame.gameTitle} (Room ${roomCode}).`
@@ -283,6 +291,9 @@ export const InviteModal: React.FC<InviteModalProps> = ({
         onClose();
       }
     } catch (err) {
+      const authErr =
+        isFirestorePermissionError(err) ||
+        (err instanceof Error && err.name.includes('AuthRequired'));
       const friendly = formatFriendlyFirestoreError(
         err,
         stage === 'room'
@@ -294,10 +305,36 @@ export const InviteModal: React.FC<InviteModalProps> = ({
         text:
           newlyCreatedCode && stage === 'invite'
             ? `Room ${newlyCreatedCode} is ready, but could not deliver the invite to ${recipient.displayName}. ${friendly}`
-            : friendly
+            : friendly,
+        authNeeded: authErr,
+        retryTarget: authErr ? recipient : undefined
       });
     } finally {
       setSendingToUid(null);
+    }
+  };
+
+  const handleRefreshAndRetry = async () => {
+    if (!feedback?.retryTarget || isRefreshingAuth) return;
+    const retryTarget = feedback.retryTarget;
+    setIsRefreshingAuth(true);
+    try {
+      if (selectedGame.gameKind === 'chess') {
+        await signInGoogleForChess(forcePopupNext);
+      } else {
+        await signInGoogleForArcade(forcePopupNext);
+      }
+      setForcePopupNext(true);
+      await handleSendInvite(retryTarget);
+    } catch (err) {
+      setFeedback({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Google sign-in could not be completed.',
+        authNeeded: true,
+        retryTarget
+      });
+    } finally {
+      setIsRefreshingAuth(false);
     }
   };
 
@@ -370,23 +407,39 @@ export const InviteModal: React.FC<InviteModalProps> = ({
         <div className="flex-1 overflow-y-auto p-4 sm:p-5 flex flex-col gap-5">
           {feedback && (
             <div
-              className={`px-3.5 py-2.5 rounded-2xl border text-xs font-semibold flex items-center justify-between gap-2 ${
+              className={`px-3.5 py-2.5 rounded-2xl border text-xs font-semibold flex flex-col gap-2 ${
                 feedback.kind === 'success'
                   ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-200'
                   : 'bg-rose-500/15 border-rose-400/40 text-rose-200'
               }`}
             >
-              <div className="flex items-center gap-2 min-w-0">
-                <Sparkles className="w-4 h-4 shrink-0" />
-                <span className="break-words">{feedback.text}</span>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Sparkles className="w-4 h-4 shrink-0" />
+                  <span className="break-words">{feedback.text}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setFeedback(null)}
+                  className="text-current opacity-75 hover:opacity-100 cursor-pointer shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => setFeedback(null)}
-                className="text-current opacity-75 hover:opacity-100 cursor-pointer shrink-0"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
+              {feedback.kind === 'error' && feedback.authNeeded && feedback.retryTarget && (
+                <button
+                  type="button"
+                  disabled={isRefreshingAuth || Boolean(sendingToUid)}
+                  onClick={() => void handleRefreshAndRetry()}
+                  className="self-start px-3 py-1.5 rounded-xl bg-white text-slate-900 font-extrabold text-[11px] hover:bg-slate-100 cursor-pointer disabled:opacity-60"
+                >
+                  {isRefreshingAuth
+                    ? 'Refreshing sign-in...'
+                    : user && !user.isAnonymous
+                    ? 'Refresh Sign-In & Retry'
+                    : 'Sign in with Google'}
+                </button>
+              )}
             </div>
           )}
 

@@ -27,15 +27,15 @@ import {
   Video
 } from 'lucide-react';
 import { signInAnonymously } from 'firebase/auth';
-import { auth, ensureAuthPersistence, backupFirebaseAuthSession, formatFriendlyFirestoreError } from '../services/firebase';
+import { auth, ensureAuthPersistence, backupFirebaseAuthSession, formatFriendlyFirestoreError, isFirestorePermissionError } from '../services/firebase';
 import { useAuth } from '../context/AuthContext';
 import { useNotifications } from '../context/NotificationContext';
 import { useCall } from '../context/CallContext';
 import { AVATAR_PRESETS, markRememberedLogin } from '../services/cloudSaveService';
 import { ThemeConfig, THEMES } from '../services/themeStore';
 import { ARCADE_GAMES, ArcadeGameType } from '../utils/arcadeEngines';
-import { createFirestoreChessRoom } from '../services/chessRoomService';
-import { createFirestoreArcadeRoom } from '../services/arcadeRoomService';
+import { createFirestoreChessRoom, signInGoogleForChess } from '../services/chessRoomService';
+import { createFirestoreArcadeRoom, signInGoogleForArcade } from '../services/arcadeRoomService';
 import { sendGameInvite } from '../services/inviteService';
 import {
   ChatMessage,
@@ -172,6 +172,13 @@ export const ChatBoxWidget: React.FC<ChatBoxWidgetProps> = ({
   const [showInvitePicker, setShowInvitePicker] = useState(false);
   const [inviteSearch, setInviteSearch] = useState('');
   const [invitingGameKey, setInvitingGameKey] = useState<string | null>(null);
+  const [failedInviteOption, setFailedInviteOption] = useState<{
+    gameKind: 'chess' | 'arcade';
+    gameType: 'chess' | ArcadeGameType;
+    gameTitle: string;
+  } | null>(null);
+  const [forceChatPopupRetry, setForceChatPopupRetry] = useState(false);
+  const [isRefreshingChatAuth, setIsRefreshingChatAuth] = useState(false);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
@@ -460,6 +467,7 @@ export const ChatBoxWidget: React.FC<ChatBoxWidgetProps> = ({
   }) => {
     if (!activePartner || !myUid || invitingGameKey) return;
     setChatError(null);
+    setFailedInviteOption(null);
     setInvitingGameKey(gameOption.gameType);
     let stage: 'room' | 'invite' = 'room';
     let createdCode = '';
@@ -511,6 +519,8 @@ export const ChatBoxWidget: React.FC<ChatBoxWidgetProps> = ({
         clientMessageId: inviteMsgId
       }).catch(() => {});
 
+      setForceChatPopupRetry(false);
+      setFailedInviteOption(null);
       setShowInvitePicker(false);
       setIsFullscreen(false);
       setChatNotice(`Invited ${activePartner.displayName} to ${gameOption.gameTitle}!`);
@@ -520,6 +530,12 @@ export const ChatBoxWidget: React.FC<ChatBoxWidgetProps> = ({
         onClose();
       }
     } catch (err) {
+      if (
+        isFirestorePermissionError(err) ||
+        (err instanceof Error && err.name.includes('AuthRequired'))
+      ) {
+        setFailedInviteOption(gameOption);
+      }
       const friendly = formatFriendlyFirestoreError(
         err,
         stage === 'room' ? 'Could not create game room.' : 'Could not send game invite.'
@@ -531,6 +547,26 @@ export const ChatBoxWidget: React.FC<ChatBoxWidgetProps> = ({
       );
     } finally {
       setInvitingGameKey(null);
+    }
+  };
+
+  const handleRefreshAndRetryInvite = async () => {
+    if (!failedInviteOption || isRefreshingChatAuth) return;
+    const option = failedInviteOption;
+    setIsRefreshingChatAuth(true);
+    setChatError(null);
+    try {
+      if (option.gameKind === 'chess') {
+        await signInGoogleForChess(forceChatPopupRetry);
+      } else {
+        await signInGoogleForArcade(forceChatPopupRetry);
+      }
+      setForceChatPopupRetry(true);
+      await handleInvitePartnerToGame(option);
+    } catch (err) {
+      setChatError(err instanceof Error ? err.message : 'Google sign-in could not be completed.');
+    } finally {
+      setIsRefreshingChatAuth(false);
     }
   };
 
@@ -761,19 +797,36 @@ export const ChatBoxWidget: React.FC<ChatBoxWidgetProps> = ({
 
       {/* Feedback banners */}
       {friendlyError && (
-        <div className="mx-3 mt-2.5 px-3 py-2 rounded-xl bg-rose-500/15 border border-rose-400/30 text-rose-200 text-[11px] flex items-start gap-2 shrink-0">
-          <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
-          <span className="flex-1 break-words">{friendlyError}</span>
-          <button
-            type="button"
-            onClick={() => {
-              setChatError(null);
-              clearAuthError();
-            }}
-            className="text-rose-300 hover:text-white cursor-pointer"
-          >
-            <X className="w-3 h-3" />
-          </button>
+        <div className="mx-3 mt-2.5 px-3 py-2 rounded-xl bg-rose-500/15 border border-rose-400/30 text-rose-200 text-[11px] flex flex-col gap-2 shrink-0">
+          <div className="flex items-start gap-2">
+            <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+            <span className="flex-1 break-words">{friendlyError}</span>
+            <button
+              type="button"
+              onClick={() => {
+                setChatError(null);
+                setFailedInviteOption(null);
+                clearAuthError();
+              }}
+              className="text-rose-300 hover:text-white cursor-pointer"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          </div>
+          {failedInviteOption && (
+            <button
+              type="button"
+              disabled={isRefreshingChatAuth || Boolean(invitingGameKey)}
+              onClick={() => void handleRefreshAndRetryInvite()}
+              className="self-start px-2.5 py-1 rounded-lg bg-white text-slate-900 font-extrabold text-[10px] hover:bg-slate-100 cursor-pointer disabled:opacity-60"
+            >
+              {isRefreshingChatAuth
+                ? 'Refreshing sign-in...'
+                : auth.currentUser && !auth.currentUser.isAnonymous
+                ? 'Refresh Sign-In & Retry'
+                : 'Sign in with Google'}
+            </button>
+          )}
         </div>
       )}
 

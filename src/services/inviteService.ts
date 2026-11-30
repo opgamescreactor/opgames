@@ -96,11 +96,26 @@ export async function sendGameInvite(params: {
   };
 
   try {
+    await auth.currentUser.getIdToken();
+  } catch {
+    throw new Error('Your sign-in session expired. Please sign in again to send game invites.');
+  }
+
+  try {
     await setDoc(ref, payload);
     return inviteId;
   } catch (err) {
     if (isPermissionDeniedError(err)) {
-      handleFirestoreError(err, OperationType.CREATE, path);
+      try {
+        await auth.currentUser.getIdToken(true);
+        await setDoc(ref, payload);
+        return inviteId;
+      } catch (retryErr) {
+        if (isPermissionDeniedError(retryErr)) {
+          handleFirestoreError(retryErr, OperationType.CREATE, path);
+        }
+        throw retryErr;
+      }
     }
     throw err;
   }
