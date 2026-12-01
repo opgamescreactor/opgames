@@ -1907,15 +1907,15 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
   },
   {
     "id": "album-graduation-track-13",
-    "title": "Good Night (feat. Mos Def & Al Be Back)",
+    "title": "Drunk and Hot Girls (feat. Mos Def)",
     "artist": "Kanye West",
     "album": "Graduation",
     "year": 2007,
-    "duration": "3:06",
-    "durationSec": 186,
+    "duration": "5:13",
+    "durationSec": 313,
     "cover": "./music/covers/kanye_graduation.jpg",
     "genre": "Hip Hop / Synthpop",
-    "audioSrc": "https://audio-ssl.itunes.apple.com/itunes-assets/AudioPreview221/v4/1b/56/3a/1b563ae1-1d46-5c40-cf88-556bed50deee/mzaf_10636000425829464416.plus.aac.p.m4a",
+    "audioSrc": "https://archive.org/download/iGraduation-CD/08%20-%20Kanye%20West%20-%20Drunk%20and%20Hot%20Girls%20(feat.%20Mos%20Def).mp3",
     "albumId": "album-graduation",
     "trackNumber": 13,
     "hasLocalAudio": true
@@ -2125,7 +2125,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 38,
     "cover": "./music/covers/kanye_tlop.jpg",
     "genre": "Hip Hop / Gospel Rap",
-    "audioSrc": "https://audio-ssl.itunes.apple.com/itunes-assets/AudioPreview221/v4/89/26/7f/89267fe3-1be9-cbc2-a9f2-24171527dd7e/mzaf_2376633459582564133.plus.aac.p.m4a",
+    "audioSrc": "https://archive.org/download/comp-d1363efa-2959-46e4-998d-dcca0c1e60e8/013-23c753a7-14_Frank_s_Track__ft._Frank_Ocean_.mp3",
     "albumId": "album-the-life-of-pablo",
     "trackNumber": 14,
     "hasLocalAudio": false
@@ -5500,7 +5500,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 336,
     "cover": "./music/covers/drake_clb.jpg",
     "genre": "Hip Hop / Trap / R&B",
-    "audioSrc": "https://archive.org/download/certified-lover-boy-drake_202609/01.%20Champagne%20Poetry.mp3",
+    "audioSrc": "https://archive.org/download/drake-clb-cdq/01-01%20Champagne%20Poetry%20by%20Drake.mp3",
     "albumId": "album-clb",
     "trackNumber": 1,
     "hasLocalAudio": true
@@ -5515,7 +5515,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 178,
     "cover": "./music/covers/drake_clb.jpg",
     "genre": "Hip Hop / Trap / R&B",
-    "audioSrc": "https://archive.org/download/certified-lover-boy-drake_202609/02.%20Papi%E2%80%99s%20Home.mp3",
+    "audioSrc": "https://archive.org/download/drake-clb-cdq/01-02%20Papi%E2%80%99s%20Home%20by%20Drake.mp3",
     "albumId": "album-clb",
     "trackNumber": 2,
     "hasLocalAudio": false
@@ -5530,7 +5530,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 221,
     "cover": "./music/covers/drake_clb.jpg",
     "genre": "Hip Hop / Trap / R&B",
-    "audioSrc": "https://archive.org/download/certified-lover-boy-drake_202609/03.%20Girls%20Want%20Girls%20Ft.%20Lil%20Baby.mp3",
+    "audioSrc": "https://archive.org/download/drake-clb-cdq/01-03%20Girls%20Want%20Girls%20%5Bfeat.%20Lil%20Baby%5D%20by%20Drake%20feat.%20Lil%20Baby.mp3",
     "albumId": "album-clb",
     "trackNumber": 3,
     "hasLocalAudio": false
@@ -5545,7 +5545,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 296,
     "cover": "./music/covers/drake_clb.jpg",
     "genre": "Hip Hop / Trap / R&B",
-    "audioSrc": "https://archive.org/download/certified-lover-boy-drake_202609/04.%20In%20The%20Bible%20Ft.%20Lil%20Durk%2C%20GIVE%CC%84ON.mp3",
+    "audioSrc": "https://archive.org/download/drake-clb-cdq/01-04%20In%20The%20Bible%20%5Bfeat.%20Lil%20Durk%20%26%20Giveon%5D%20by%20Drake%20feat.%20Lil%20Durk%20%26%20GIV%C4%92ON.mp3",
     "albumId": "album-clb",
     "trackNumber": 4,
     "hasLocalAudio": false
@@ -5560,7 +5560,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 228,
     "cover": "./music/covers/drake_clb.jpg",
     "genre": "Hip Hop / Trap / R&B",
-    "audioSrc": "https://archive.org/download/certified-lover-boy-drake_202609/05.%20Love%20All%20Ft.%20JAY%CC%88-Z.mp3",
+    "audioSrc": "https://archive.org/download/drake-clb-cdq/01-05%20Love%20All%20%5Bfeat.%20JA%C5%B8-Z%5D%20by%20Drake%20feat.%20JA%C5%B8-Z.mp3",
     "albumId": "album-clb",
     "trackNumber": 5,
     "hasLocalAudio": false
@@ -5575,7 +5575,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 291,
     "cover": "./music/covers/drake_clb.jpg",
     "genre": "Hip Hop / Trap / R&B",
-    "audioSrc": "https://archive.org/download/certified-lover-boy-drake_202609/06.%20Fair%20Trade%20Ft.%20Travis%20Scott.mp3",
+    "audioSrc": "https://archive.org/download/drake-clb-cdq/01-06%20Fair%20Trade%20%5Bfeat.%20Travis%20Scott%5D%20by%20Drake%20feat.%20Travis%20Scott.mp3",
     "albumId": "album-clb",
     "trackNumber": 6,
     "hasLocalAudio": false
@@ -5590,7 +5590,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 257,
     "cover": "./music/covers/drake_clb.jpg",
     "genre": "Hip Hop / Trap / R&B",
-    "audioSrc": "https://archive.org/download/certified-lover-boy-drake_202609/07.%20Way%202%20Sexy%20Ft.%20Future%2C%20Young%20Thug.mp3",
+    "audioSrc": "https://archive.org/download/drake-clb-cdq/01-07%20Way%202%20Sexy%20%5Bfeat.%20Future%20%26%20Young%20Thug%5D%20by%20Drake%20feat.%20Future%20%26%20Young%20Thug.mp3",
     "albumId": "album-clb",
     "trackNumber": 7,
     "hasLocalAudio": false
@@ -5605,7 +5605,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 308,
     "cover": "./music/covers/drake_clb.jpg",
     "genre": "Hip Hop / Trap / R&B",
-    "audioSrc": "https://archive.org/download/certified-lover-boy-drake_202609/08.%20TSU.mp3",
+    "audioSrc": "https://archive.org/download/drake-clb-cdq/01-08%20TSU%20by%20Drake.mp3",
     "albumId": "album-clb",
     "trackNumber": 8,
     "hasLocalAudio": false
@@ -5620,7 +5620,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 273,
     "cover": "./music/covers/drake_clb.jpg",
     "genre": "Hip Hop / Trap / R&B",
-    "audioSrc": "https://archive.org/download/certified-lover-boy-drake_202609/09.%20N%202%20Deep%20Ft.%20Future.mp3",
+    "audioSrc": "https://archive.org/download/drake-clb-cdq/01-09%20N%202%20Deep%20%5Bfeat.%20Future%5D%20by%20Drake%20feat.%20Future.mp3",
     "albumId": "album-clb",
     "trackNumber": 9,
     "hasLocalAudio": false
@@ -5635,7 +5635,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 205,
     "cover": "./music/covers/drake_clb.jpg",
     "genre": "Hip Hop / Trap / R&B",
-    "audioSrc": "https://archive.org/download/certified-lover-boy-drake_202609/10.%20Pipe%20Down.mp3",
+    "audioSrc": "https://archive.org/download/drake-clb-cdq/01-10%20Pipe%20Down%20by%20Drake.mp3",
     "albumId": "album-clb",
     "trackNumber": 10,
     "hasLocalAudio": false
@@ -5650,7 +5650,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 133,
     "cover": "./music/covers/drake_clb.jpg",
     "genre": "Hip Hop / Trap / R&B",
-    "audioSrc": "https://archive.org/download/certified-lover-boy-drake_202609/11.%20Yebba%E2%80%99s%20Heartbreak%20Ft.%20Yebba.mp3",
+    "audioSrc": "https://archive.org/download/drake-clb-cdq/01-11%20Yebba%E2%80%99s%20Heartbreak%20by%20Drake%20%26%20Yebba.mp3",
     "albumId": "album-clb",
     "trackNumber": 11,
     "hasLocalAudio": false
@@ -5665,7 +5665,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 204,
     "cover": "./music/covers/drake_clb.jpg",
     "genre": "Hip Hop / Trap / R&B",
-    "audioSrc": "https://archive.org/download/certified-lover-boy-drake_202609/12.%20No%20Friends%20In%20The%20Industry.mp3",
+    "audioSrc": "https://archive.org/download/drake-clb-cdq/01-12%20No%20Friends%20In%20The%20Industry%20by%20Drake.mp3",
     "albumId": "album-clb",
     "trackNumber": 12,
     "hasLocalAudio": false
@@ -5680,7 +5680,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 242,
     "cover": "./music/covers/drake_clb.jpg",
     "genre": "Hip Hop / Trap / R&B",
-    "audioSrc": "https://archive.org/download/certified-lover-boy-drake_202609/13.%20Knife%20Talk%20Ft.%2021%20Savage%2C%20Project%20Pat.mp3",
+    "audioSrc": "https://archive.org/download/drake-clb-cdq/01-13%20Knife%20Talk%20%5Bfeat.%2021%20Savage%20%26%20Project%20Pat%5D%20by%20Drake%20feat.%2021%20Savage%20%26%20Project%20Pat.mp3",
     "albumId": "album-clb",
     "trackNumber": 13,
     "hasLocalAudio": false
@@ -5695,7 +5695,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 239,
     "cover": "./music/covers/drake_clb.jpg",
     "genre": "Hip Hop / Trap / R&B",
-    "audioSrc": "https://archive.org/download/certified-lover-boy-drake_202609/14.%207am%20On%20Bridle%20Path.mp3",
+    "audioSrc": "https://archive.org/download/drake-clb-cdq/01-14%207am%20On%20Bridle%20Path%20by%20Drake.mp3",
     "albumId": "album-clb",
     "trackNumber": 14,
     "hasLocalAudio": false
@@ -5710,7 +5710,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 269,
     "cover": "./music/covers/drake_clb.jpg",
     "genre": "Hip Hop / Trap / R&B",
-    "audioSrc": "https://archive.org/download/certified-lover-boy-drake_202609/15.%20Race%20My%20Mind.mp3",
+    "audioSrc": "https://archive.org/download/drake-clb-cdq/01-15%20Race%20My%20Mind%20by%20Drake.mp3",
     "albumId": "album-clb",
     "trackNumber": 15,
     "hasLocalAudio": false
@@ -5725,7 +5725,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 198,
     "cover": "./music/covers/drake_clb.jpg",
     "genre": "Hip Hop / Trap / R&B",
-    "audioSrc": "https://archive.org/download/certified-lover-boy-drake_202609/16.%20Fountains%20Ft.%20Tems.mp3",
+    "audioSrc": "https://archive.org/download/drake-clb-cdq/01-16%20Fountains%20%5Bfeat.%20Tems%5D%20by%20Drake%20feat.%20Tems.mp3",
     "albumId": "album-clb",
     "trackNumber": 16,
     "hasLocalAudio": false
@@ -5740,7 +5740,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 229,
     "cover": "./music/covers/drake_clb.jpg",
     "genre": "Hip Hop / Trap / R&B",
-    "audioSrc": "https://archive.org/download/certified-lover-boy-drake_202609/17.%20Get%20Along%20Better%20Ft.%20Ty%20Dolla%20%24ign.mp3",
+    "audioSrc": "https://archive.org/download/drake-clb-cdq/01-17%20Get%20Along%20Better%20%5Bfeat.%20Ty%20Dolla%20%24ign%5D%20by%20Drake%20feat.%20Ty%20Dolla%20%24ign.mp3",
     "albumId": "album-clb",
     "trackNumber": 17,
     "hasLocalAudio": false
@@ -5755,7 +5755,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 213,
     "cover": "./music/covers/drake_clb.jpg",
     "genre": "Hip Hop / Trap / R&B",
-    "audioSrc": "https://archive.org/download/certified-lover-boy-drake_202609/18.%20You%20Only%20Live%20Twice%20Ft.%20Lil%20Wayne%2C%20Rick%20Ross.mp3",
+    "audioSrc": "https://archive.org/download/drake-clb-cdq/01-18%20You%20Only%20Live%20Twice%20%5Bfeat.%20Lil%20Wayne%20%26%20Rick%20Ross%5D%20by%20Drake%20feat.%20Lil%20Wayne%20%26%20Rick%20Ross.mp3",
     "albumId": "album-clb",
     "trackNumber": 18,
     "hasLocalAudio": false
@@ -5770,7 +5770,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 252,
     "cover": "./music/covers/drake_clb.jpg",
     "genre": "Hip Hop / Trap / R&B",
-    "audioSrc": "https://archive.org/download/certified-lover-boy-drake_202609/19.%20IMY2%20Ft.%20Kid%20Cudi.mp3",
+    "audioSrc": "https://archive.org/download/drake-clb-cdq/01-19%20IMY2%20%5Bfeat.%20Kid%20Cudi%5D%20by%20Drake%20feat.%20Kid%20Cudi.mp3",
     "albumId": "album-clb",
     "trackNumber": 19,
     "hasLocalAudio": false
@@ -5785,7 +5785,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 245,
     "cover": "./music/covers/drake_clb.jpg",
     "genre": "Hip Hop / Trap / R&B",
-    "audioSrc": "https://archive.org/download/certified-lover-boy-drake_202609/20.%20Fucking%20Fans.mp3",
+    "audioSrc": "https://archive.org/download/drake-clb-cdq/01-20%20F%20g%20Fans%20by%20Drake.mp3",
     "albumId": "album-clb",
     "trackNumber": 20,
     "hasLocalAudio": false
@@ -5800,7 +5800,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 351,
     "cover": "./music/covers/drake_clb.jpg",
     "genre": "Hip Hop / Trap / R&B",
-    "audioSrc": "https://archive.org/download/certified-lover-boy-drake_202609/21.%20The%20Remorse.mp3",
+    "audioSrc": "https://archive.org/download/drake-clb-cdq/01-21%20The%20Remorse%20by%20Drake.mp3",
     "albumId": "album-clb",
     "trackNumber": 21,
     "hasLocalAudio": false
@@ -6385,7 +6385,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 129,
     "cover": "./music/covers/j_cole_2014_forest_hills_drive.jpg",
     "genre": "Hip Hop / Conscious Rap",
-    "audioSrc": "https://archive.org/download/13-note-to-self_202605/01%20Intro.mp3",
+    "audioSrc": "https://archive.org/download/2014-forest-hills-drive-24bit-flac-10-year-anniversary-edition_1/01%20Intro.mp3",
     "albumId": "album-j-cole-fhd",
     "trackNumber": 1,
     "hasLocalAudio": true
@@ -6400,7 +6400,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 242,
     "cover": "./music/covers/j_cole_2014_forest_hills_drive.jpg",
     "genre": "Hip Hop / Conscious Rap",
-    "audioSrc": "https://archive.org/download/13-note-to-self_202605/02%20January%2028th.mp3",
+    "audioSrc": "https://archive.org/download/2014-forest-hills-drive-24bit-flac-10-year-anniversary-edition_1/02%20January%2028th.mp3",
     "albumId": "album-j-cole-fhd",
     "trackNumber": 2,
     "hasLocalAudio": true
@@ -6415,7 +6415,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 239,
     "cover": "./music/covers/j_cole_2014_forest_hills_drive.jpg",
     "genre": "Hip Hop / Conscious Rap",
-    "audioSrc": "https://archive.org/download/13-note-to-self_202605/03%20Wet%20Dreamz.mp3",
+    "audioSrc": "https://archive.org/download/2014-forest-hills-drive-24bit-flac-10-year-anniversary-edition_1/03%20Wet%20Dreamz.mp3",
     "albumId": "album-j-cole-fhd",
     "trackNumber": 3,
     "hasLocalAudio": true
@@ -6430,7 +6430,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 264,
     "cover": "./music/covers/j_cole_2014_forest_hills_drive.jpg",
     "genre": "Hip Hop / Conscious Rap",
-    "audioSrc": "https://archive.org/download/13-note-to-self_202605/04%2003'%20Adolescence.mp3",
+    "audioSrc": "https://archive.org/download/2014-forest-hills-drive-24bit-flac-10-year-anniversary-edition_1/04%2003%E2%80%99%20Adolescence.mp3",
     "albumId": "album-j-cole-fhd",
     "trackNumber": 4,
     "hasLocalAudio": true
@@ -6445,7 +6445,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 269,
     "cover": "./music/covers/j_cole_2014_forest_hills_drive.jpg",
     "genre": "Hip Hop / Conscious Rap",
-    "audioSrc": "https://archive.org/download/13-note-to-self_202605/05%20A%20Tale%20Of%202%20Citiez.mp3",
+    "audioSrc": "https://archive.org/download/2014-forest-hills-drive-24bit-flac-10-year-anniversary-edition_1/05%20A%20Tale%20Of%202%20Citiez.mp3",
     "albumId": "album-j-cole-fhd",
     "trackNumber": 5,
     "hasLocalAudio": true
@@ -6460,7 +6460,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 288,
     "cover": "./music/covers/j_cole_2014_forest_hills_drive.jpg",
     "genre": "Hip Hop / Conscious Rap",
-    "audioSrc": "https://archive.org/download/13-note-to-self_202605/06%20Fire%20Squad.mp3",
+    "audioSrc": "https://archive.org/download/2014-forest-hills-drive-24bit-flac-10-year-anniversary-edition_1/06%20Fire%20Squad.mp3",
     "albumId": "album-j-cole-fhd",
     "trackNumber": 6,
     "hasLocalAudio": true
@@ -6475,7 +6475,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 257,
     "cover": "./music/covers/j_cole_2014_forest_hills_drive.jpg",
     "genre": "Hip Hop / Conscious Rap",
-    "audioSrc": "https://archive.org/download/13-note-to-self_202605/07%20St.%20Tropez.mp3",
+    "audioSrc": "https://archive.org/download/2014-forest-hills-drive-24bit-flac-10-year-anniversary-edition_1/07%20St.%20Tropez.mp3",
     "albumId": "album-j-cole-fhd",
     "trackNumber": 7,
     "hasLocalAudio": true
@@ -6490,7 +6490,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 301,
     "cover": "./music/covers/j_cole_2014_forest_hills_drive.jpg",
     "genre": "Hip Hop / Conscious Rap",
-    "audioSrc": "https://archive.org/download/13-note-to-self_202605/08%20G.O.M.D..mp3",
+    "audioSrc": "https://archive.org/download/2014-forest-hills-drive-24bit-flac-10-year-anniversary-edition_1/08%20G.O.M.D.mp3",
     "albumId": "album-j-cole-fhd",
     "trackNumber": 8,
     "hasLocalAudio": true
@@ -6505,7 +6505,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 292,
     "cover": "./music/covers/j_cole_2014_forest_hills_drive.jpg",
     "genre": "Hip Hop / Conscious Rap",
-    "audioSrc": "https://archive.org/download/13-note-to-self_202605/09%20No%20Role%20Modelz.mp3",
+    "audioSrc": "https://archive.org/download/2014-forest-hills-drive-24bit-flac-10-year-anniversary-edition_1/09%20No%20Role%20Modelz.mp3",
     "albumId": "album-j-cole-fhd",
     "trackNumber": 9,
     "hasLocalAudio": true
@@ -6520,7 +6520,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 219,
     "cover": "./music/covers/j_cole_2014_forest_hills_drive.jpg",
     "genre": "Hip Hop / Conscious Rap",
-    "audioSrc": "https://archive.org/download/13-note-to-self_202605/10%20Hello.mp3",
+    "audioSrc": "https://archive.org/download/2014-forest-hills-drive-24bit-flac-10-year-anniversary-edition_1/10%20Hello.mp3",
     "albumId": "album-j-cole-fhd",
     "trackNumber": 10,
     "hasLocalAudio": true
@@ -6535,7 +6535,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 293,
     "cover": "./music/covers/j_cole_2014_forest_hills_drive.jpg",
     "genre": "Hip Hop / Conscious Rap",
-    "audioSrc": "https://archive.org/download/13-note-to-self_202605/11%20Apparently.mp3",
+    "audioSrc": "https://archive.org/download/2014-forest-hills-drive-24bit-flac-10-year-anniversary-edition_1/11%20Apparently.mp3",
     "albumId": "album-j-cole-fhd",
     "trackNumber": 11,
     "hasLocalAudio": true
@@ -6550,7 +6550,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 211,
     "cover": "./music/covers/j_cole_2014_forest_hills_drive.jpg",
     "genre": "Hip Hop / Conscious Rap",
-    "audioSrc": "https://archive.org/download/13-note-to-self_202605/12%20Love%20Yourz.mp3",
+    "audioSrc": "https://archive.org/download/2014-forest-hills-drive-24bit-flac-10-year-anniversary-edition_1/12%20Love%20Yourz.mp3",
     "albumId": "album-j-cole-fhd",
     "trackNumber": 12,
     "hasLocalAudio": true
@@ -6565,7 +6565,7 @@ export const REAL_MUSIC_CATALOG: MusicTrack[] = [
     "durationSec": 875,
     "cover": "./music/covers/j_cole_2014_forest_hills_drive.jpg",
     "genre": "Hip Hop / Conscious Rap",
-    "audioSrc": "https://archive.org/download/13-note-to-self_202605/13%20Note%20To%20Self.mp3",
+    "audioSrc": "https://archive.org/download/2014-forest-hills-drive-24bit-flac-10-year-anniversary-edition_1/13%20Note%20To%20Self.mp3",
     "albumId": "album-j-cole-fhd",
     "trackNumber": 13,
     "hasLocalAudio": true

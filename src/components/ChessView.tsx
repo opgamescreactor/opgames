@@ -91,6 +91,7 @@ import {
   ChessRoomViewPayload,
   claimFirestoreChessTimeout,
   createFirestoreChessRoom,
+  ensureChessFirebaseUid,
   joinFirestoreChessRoom,
   leaveFirestoreChessRoom,
   resignFirestoreChessRoom,
@@ -306,6 +307,7 @@ type OnlineTransport = 'ws' | 'firestore';
 
 function shouldPreferLocalWs(): boolean {
   if (typeof window === 'undefined') return false;
+  if (auth.currentUser) return false;
   const hostname = window.location.hostname;
   return hostname === 'localhost' || hostname === '127.0.0.1';
 }
@@ -655,6 +657,7 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
     | null
   >(null);
   const forcePopupOnRetryRef = useRef(false);
+  const roomOpSeqRef = useRef(0);
   const timeoutClaimedPlyRef = useRef<number>(-1);
   const lastOnlineHistoryLenRef = useRef<number>(0);
   const lastOnlineRoomRef = useRef<string | null>(null);
@@ -1077,6 +1080,7 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
   );
 
   const createOnlineViaFirestore = useCallback(async () => {
+    const opSeq = ++roomOpSeqRef.current;
     setOnlineError(null);
     setOnlineAuthNeeded(false);
     pendingOnlineMoveRef.current = null;
@@ -1092,10 +1096,12 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
         preferredColor: sidePref,
         timeControlId
       });
+      if (roomOpSeqRef.current !== opSeq) return;
       pendingAuthActionRef.current = null;
       forcePopupOnRetryRef.current = false;
       startFirestoreRoomSubscription(code, uid);
     } catch (err) {
+      if (roomOpSeqRef.current !== opSeq) return;
       setWsStatus('disconnected');
       if (err instanceof ChessAuthRequiredError) {
         pendingAuthActionRef.current = { kind: 'create' };
@@ -1123,6 +1129,7 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
 
   const joinOnlineViaFirestore = useCallback(
     async (cleanCode: string) => {
+      const opSeq = ++roomOpSeqRef.current;
       setOnlineError(null);
       setOnlineAuthNeeded(false);
       pendingOnlineMoveRef.current = null;
@@ -1137,11 +1144,13 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
           playerId,
           playerName: playerName.trim() || 'Player'
         });
+        if (roomOpSeqRef.current !== opSeq) return;
         pendingAuthActionRef.current = null;
         forcePopupOnRetryRef.current = false;
         applyOnlineRoomSync(payload);
         startFirestoreRoomSubscription(code, uid);
       } catch (err) {
+        if (roomOpSeqRef.current !== opSeq) return;
         setWsStatus('disconnected');
         if (err instanceof ChessAuthRequiredError) {
           pendingAuthActionRef.current = { kind: 'join', code: cleanCode };
@@ -1338,10 +1347,11 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
     const cleanCode = sanitizeRoomCode(pendingChessJoinCode);
     clearPendingChessJoinCode();
     if (!cleanCode) return;
+    setTrackedChessRoom(null);
     setMode('online');
     setJoinCodeInput(cleanCode);
     void joinOnlineViaFirestore(cleanCode);
-  }, [pendingChessJoinCode, clearPendingChessJoinCode, joinOnlineViaFirestore]);
+  }, [pendingChessJoinCode, clearPendingChessJoinCode, setTrackedChessRoom, joinOnlineViaFirestore]);
 
   // Keep global background turn watcher synced for Firestore chess rooms
   useEffect(() => {
@@ -1368,15 +1378,13 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
   const handleGoogleSignInForOnline = async () => {
     setOnlineSigningIn(true);
     setOnlineError(null);
-    const shouldForcePopup =
-      forcePopupOnRetryRef.current ||
-      Boolean(auth.currentUser && !auth.currentUser.isAnonymous);
+    const shouldForcePopup = forcePopupOnRetryRef.current;
     try {
       await signInGoogleForChess(shouldForcePopup);
       setOnlineAuthNeeded(false);
       const pending = pendingAuthActionRef.current;
       pendingAuthActionRef.current = null;
-      forcePopupOnRetryRef.current = true;
+      forcePopupOnRetryRef.current = !shouldForcePopup;
       if (pending?.kind === 'create') {
         await createOnlineViaFirestore();
       } else if (pending?.kind === 'join') {
@@ -1387,6 +1395,7 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
         forcePopupOnRetryRef.current = false;
       }
     } catch (err) {
+      forcePopupOnRetryRef.current = true;
       setOnlineError(
         err instanceof Error ? err.message : 'Google sign-in could not be completed.'
       );
@@ -1438,6 +1447,7 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
   };
 
   const handleLeaveRoom = () => {
+    roomOpSeqRef.current += 1;
     const codeToLeave = onlineRoomCode;
     setTrackedChessRoom(null);
     if (codeToLeave) {
@@ -1636,7 +1646,7 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
       }
 
       if (!senderUid || auth.currentUser?.uid !== senderUid) {
-        throw new ChessAuthRequiredError('Sign in with Google once to invite friends directly.');
+        senderUid = await ensureChessFirebaseUid();
       }
 
       stage = 'invite';

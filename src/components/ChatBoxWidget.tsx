@@ -465,8 +465,8 @@ export const ChatBoxWidget: React.FC<ChatBoxWidgetProps> = ({
     gameType: 'chess' | ArcadeGameType;
     gameTitle: string;
   }) => {
-    const senderUid = auth.currentUser?.uid || myUid;
-    if (!activePartner || !senderUid || invitingGameKey) return;
+    const initialUid = auth.currentUser?.uid || myUid;
+    if (!activePartner || !initialUid || invitingGameKey) return;
     setChatError(null);
     setFailedInviteOption(null);
     setInvitingGameKey(gameOption.gameType);
@@ -474,24 +474,26 @@ export const ChatBoxWidget: React.FC<ChatBoxWidgetProps> = ({
     let createdCode = '';
 
     try {
-      const playerId = senderUid;
+      let senderUid = initialUid;
       let code = '';
       if (gameOption.gameKind === 'chess') {
         const res = await createFirestoreChessRoom({
-          playerId,
+          playerId: senderUid,
           playerName: myDisplayName,
           preferredColor: 'w',
           timeControlId: 'none'
         });
         code = res.code;
+        senderUid = res.uid || senderUid;
       } else {
         const res = await createFirestoreArcadeRoom({
           gameType: gameOption.gameType as ArcadeGameType,
-          playerId,
+          playerId: senderUid,
           playerName: myDisplayName,
           preferredSeat: 'p1'
         });
         code = res.code;
+        senderUid = res.uid || senderUid;
       }
       createdCode = code;
 
@@ -554,8 +556,7 @@ export const ChatBoxWidget: React.FC<ChatBoxWidgetProps> = ({
   const handleRefreshAndRetryInvite = async () => {
     if (!failedInviteOption || isRefreshingChatAuth) return;
     const option = failedInviteOption;
-    const shouldForcePopup =
-      forceChatPopupRetry || Boolean(auth.currentUser && !auth.currentUser.isAnonymous);
+    const shouldForcePopup = forceChatPopupRetry;
     setIsRefreshingChatAuth(true);
     setChatError(null);
     try {
@@ -564,9 +565,10 @@ export const ChatBoxWidget: React.FC<ChatBoxWidgetProps> = ({
       } else {
         await signInGoogleForArcade(shouldForcePopup);
       }
-      setForceChatPopupRetry(true);
+      setForceChatPopupRetry(!shouldForcePopup);
       await handleInvitePartnerToGame(option);
     } catch (err) {
+      setForceChatPopupRetry(true);
       setChatError(err instanceof Error ? err.message : 'Google sign-in could not be completed.');
     } finally {
       setIsRefreshingChatAuth(false);

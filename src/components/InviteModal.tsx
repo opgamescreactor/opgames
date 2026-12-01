@@ -21,8 +21,8 @@ import { AVATAR_PRESETS } from '../services/cloudSaveService';
 import { doc, getDoc } from 'firebase/firestore';
 import { auth, db, formatFriendlyFirestoreError, isFirestorePermissionError } from '../services/firebase';
 import { ARCADE_GAMES, ArcadeGameMeta, ArcadeGameType, getArcadeGameMeta } from '../utils/arcadeEngines';
-import { createFirestoreChessRoom, signInGoogleForChess } from '../services/chessRoomService';
-import { createFirestoreArcadeRoom, signInGoogleForArcade } from '../services/arcadeRoomService';
+import { createFirestoreChessRoom, ensureChessFirebaseUid, signInGoogleForChess } from '../services/chessRoomService';
+import { createFirestoreArcadeRoom, ensureArcadeFirebaseUid, signInGoogleForArcade } from '../services/arcadeRoomService';
 import { cancelGameInvite, GameInvite, InviteGameKind, InviteGameType, sendGameInvite } from '../services/inviteService';
 import { createChatMessageId, deriveFriendCode, isProfileOnlineNow, sendDirectMessage } from '../services/chatService';
 
@@ -101,7 +101,9 @@ export const InviteModal: React.FC<InviteModalProps> = ({
   } | null>(null);
 
   const myUid = auth.currentUser?.uid || user?.uid || '';
-  const isFirebaseAuthenticated = Boolean(isSignedIn && myUid && auth.currentUser?.uid === myUid);
+  const isFirebaseAuthenticated = Boolean(
+    myUid && (isSignedIn || auth.currentUser?.uid === myUid)
+  );
   const myDisplayName =
     profile?.displayName || user?.displayName || 'Player';
   const myAvatarId = profile?.avatarId || 'melon_classic';
@@ -219,28 +221,18 @@ export const InviteModal: React.FC<InviteModalProps> = ({
   const border = activeTheme.border || 'rgba(255,255,255,0.12)';
 
   const handleSendInvite = async (recipient: InviteRecipient) => {
-    const activeUid = auth.currentUser?.uid || myUid;
-    const activeAuthenticated = Boolean(
-      activeUid &&
-        auth.currentUser &&
-        auth.currentUser.uid === activeUid &&
-        !auth.currentUser.isAnonymous
-    );
-    if (!activeAuthenticated) {
-      setFeedback({
-        kind: 'error',
-        text: 'Sign in with Google first to send game invites.',
-        authNeeded: true,
-        retryTarget: recipient
-      });
-      return;
-    }
-
     setFeedback(null);
     setSendingToUid(recipient.uid);
     let stage: 'room' | 'invite' = 'room';
     let newlyCreatedCode = '';
     try {
+      let activeUid = '';
+      if (selectedGame.gameKind === 'chess') {
+        activeUid = await ensureChessFirebaseUid();
+      } else {
+        activeUid = await ensureArcadeFirebaseUid();
+      }
+
       let roomCode = '';
       if (reuseActiveRoom && matchingActiveRoomCode) {
         try {
@@ -341,8 +333,7 @@ export const InviteModal: React.FC<InviteModalProps> = ({
   const handleRefreshAndRetry = async () => {
     if (!feedback?.retryTarget || isRefreshingAuth) return;
     const retryTarget = feedback.retryTarget;
-    const shouldForcePopup =
-      forcePopupNext || Boolean(auth.currentUser && !auth.currentUser.isAnonymous);
+    const shouldForcePopup = forcePopupNext;
     setIsRefreshingAuth(true);
     try {
       if (selectedGame.gameKind === 'chess') {
@@ -350,9 +341,10 @@ export const InviteModal: React.FC<InviteModalProps> = ({
       } else {
         await signInGoogleForArcade(shouldForcePopup);
       }
-      setForcePopupNext(true);
+      setForcePopupNext(!shouldForcePopup);
       await handleSendInvite(retryTarget);
     } catch (err) {
+      setForcePopupNext(true);
       setFeedback({
         kind: 'error',
         text: err instanceof Error ? err.message : 'Google sign-in could not be completed.',

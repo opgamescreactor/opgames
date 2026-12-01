@@ -648,7 +648,7 @@ async function startServer() {
     const job = (async (): Promise<string | null> => {
       const tmp = `${dest}.${process.pid}.${Date.now()}.tmp`;
       const connectAc = new AbortController();
-      const connectTimer = setTimeout(() => connectAc.abort(), 15000);
+      const connectTimer = setTimeout(() => connectAc.abort(), 45000);
       try {
         if (!fs.existsSync(cacheMusicDir)) {
           fs.mkdirSync(cacheMusicDir, { recursive: true });
@@ -736,6 +736,7 @@ async function startServer() {
         });
       } finally {
         clearTimeout(connectTimer);
+        req.off('close', onReqClose);
       }
 
       if (!remoteRes.ok && remoteRes.status !== 206) {

@@ -105,6 +105,7 @@ import {
   ArcadeRoomViewPayload,
   clearArcadeRoomCache,
   createFirestoreArcadeRoom,
+  ensureArcadeFirebaseUid,
   joinFirestoreArcadeRoom,
   leaveFirestoreArcadeRoom,
   resignFirestoreArcadeRoom,
@@ -140,6 +141,7 @@ const DIFFICULTY_LABELS: Record<ArcadeBotDifficulty, string> = {
 
 function getLocalArcadeWsUrl(): string | null {
   if (typeof window === 'undefined') return null;
+  if (auth.currentUser) return null;
   const host = window.location.hostname;
   if (host === 'localhost' || host === '127.0.0.1') {
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -191,6 +193,7 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
     | null
   >(null);
   const forcePopupOnRetryRef = useRef(false);
+  const roomOpSeqRef = useRef(0);
 
   const pendingMoveRef = useRef<{
     code: string;
@@ -490,6 +493,7 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
 
   const createViaFirestore = useCallback(
     async (targetGame: ArcadeGameType) => {
+      const opSeq = ++roomOpSeqRef.current;
       setOnlineError(null);
       setOnlineAuthNeeded(false);
       pendingMoveRef.current = null;
@@ -505,10 +509,12 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
           playerName: playerName.trim() || 'Player',
           preferredSeat: seatPref
         });
+        if (roomOpSeqRef.current !== opSeq) return;
         pendingAuthActionRef.current = null;
         forcePopupOnRetryRef.current = false;
         startFirestoreSub(code, uid);
       } catch (err) {
+        if (roomOpSeqRef.current !== opSeq) return;
         setConnStatus('disconnected');
         if (err instanceof ArcadeAuthRequiredError) {
           pendingAuthActionRef.current = { kind: 'create' };
@@ -528,6 +534,7 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
 
   const joinViaFirestore = useCallback(
     async (cleanCode: string) => {
+      const opSeq = ++roomOpSeqRef.current;
       setOnlineError(null);
       setOnlineAuthNeeded(false);
       pendingMoveRef.current = null;
@@ -542,11 +549,13 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
           playerId,
           playerName: playerName.trim() || 'Player'
         });
+        if (roomOpSeqRef.current !== opSeq) return;
         pendingAuthActionRef.current = null;
         forcePopupOnRetryRef.current = false;
         applyOnlineSync(payload);
         startFirestoreSub(code, uid);
       } catch (err) {
+        if (roomOpSeqRef.current !== opSeq) return;
         setConnStatus('disconnected');
         if (err instanceof ArcadeAuthRequiredError) {
           pendingAuthActionRef.current = { kind: 'join', code: cleanCode };
@@ -726,6 +735,7 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
   );
 
   const handleLeaveRoom = useCallback(() => {
+    roomOpSeqRef.current += 1;
     const leavingCode = roomCode;
     setTrackedArcadeRoom(null);
     if (leavingCode) {
@@ -813,13 +823,15 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
   useEffect(() => {
     if (!pendingArcadeJoinCode) return;
     const clean = sanitizeArcadeRoomCode(pendingArcadeJoinCode);
+    deepLinkedRef.current = true;
+    setTrackedArcadeRoom(null);
     clearPendingArcadeJoinCode();
     if (clean.length < 4) return;
     setMode('online');
     setViewStage('play');
     setJoinCodeInput(clean);
     void joinViaFirestore(clean);
-  }, [pendingArcadeJoinCode, clearPendingArcadeJoinCode, joinViaFirestore]);
+  }, [pendingArcadeJoinCode, clearPendingArcadeJoinCode, setTrackedArcadeRoom, joinViaFirestore]);
 
   // Sync background turn watcher when seated in a Firestore arcade room
   useEffect(() => {
@@ -1000,7 +1012,7 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
       }
 
       if (!senderUid || auth.currentUser?.uid !== senderUid) {
-        throw new ArcadeAuthRequiredError('Sign in with Google once to invite friends directly.');
+        senderUid = await ensureArcadeFirebaseUid();
       }
 
       stage = 'invite';
@@ -1063,15 +1075,13 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
   const handleGoogleSignIn = async () => {
     setIsSigningIn(true);
     setOnlineError(null);
-    const shouldForcePopup =
-      forcePopupOnRetryRef.current ||
-      Boolean(auth.currentUser && !auth.currentUser.isAnonymous);
+    const shouldForcePopup = forcePopupOnRetryRef.current;
     try {
       await signInGoogleForArcade(shouldForcePopup);
       setOnlineAuthNeeded(false);
       const pending = pendingAuthActionRef.current;
       pendingAuthActionRef.current = null;
-      forcePopupOnRetryRef.current = true;
+      forcePopupOnRetryRef.current = !shouldForcePopup;
       if (pending?.kind === 'create') {
         await createViaFirestore(selectedGame);
       } else if (pending?.kind === 'join') {
@@ -1082,6 +1092,7 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
         forcePopupOnRetryRef.current = false;
       }
     } catch (err) {
+      forcePopupOnRetryRef.current = true;
       setOnlineError(err instanceof Error ? err.message : 'Google sign-in failed.');
     } finally {
       setIsSigningIn(false);

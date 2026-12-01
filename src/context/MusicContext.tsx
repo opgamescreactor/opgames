@@ -51,11 +51,8 @@ const MusicContext = createContext<MusicContextType | null>(null);
 const CUSTOM_MUSIC_KEY = 'owen_custom_music_list';
 const LIKED_MUSIC_KEY = 'owen_liked_music';
 const MUSIC_VOL_KEY = 'owen_music_volume';
-const STREAM_MODE_KEY = 'owen_music_stream_mode_v2';
+const STREAM_MODE_KEY = 'owen_music_stream_mode_v3';
 const APPLE_CACHE_KEY = 'owen_apple_cdn_cache_v1';
-
-// Live Cloud Run proxy URL used when running from static hosts (e.g. GitHub Pages) where /api/* isn't local
-const CLOUD_PROXY_BASE = 'https://ais-pre-7ylqt33cxq7bzpzpildi3y-58002627990.us-east1.run.app';
 
 function detectStaticHost(): boolean {
   if (typeof window === 'undefined') return false;
@@ -87,6 +84,7 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const currentTrackIdRef = useRef<string | null>(null);
   const activeTrackRef = useRef<CustomTrack | null>(null);
   const playAttemptRef = useRef<number>(0);
+  const waterfallAttemptRef = useRef<number | null>(null);
   const nextTrackRef = useRef<() => void>(() => {});
   const prevTrackRef = useRef<() => void>(() => {});
   const isPlayingRef = useRef<boolean>(false);
@@ -118,8 +116,9 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const [streamMode, setStreamModeState] = useState<StreamMode>(() => {
     try {
-      const saved = localStorage.getItem(STREAM_MODE_KEY);
-      if (saved === 'apple' || saved === 'auto') return saved;
+      // Clear legacy preview mode locks so full-length streams always play by default
+      localStorage.removeItem('owen_music_stream_mode_v2');
+      localStorage.removeItem(STREAM_MODE_KEY);
     } catch {}
     return 'auto';
   });
@@ -127,9 +126,6 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const setStreamMode = useCallback((mode: StreamMode) => {
     setStreamModeState(mode);
     setAudioError(null);
-    try {
-      localStorage.setItem(STREAM_MODE_KEY, mode);
-    } catch {}
   }, []);
 
   const [activeStreamSource, setActiveStreamSource] = useState<ActiveStreamSource>('proxy');
@@ -355,8 +351,11 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           }
           return null;
         }
-        const base = detectStaticHost() ? CLOUD_PROXY_BASE : '';
-        return { url: buildProxyUrl(mappedRemote, target, base), source: 'proxy' };
+        const staticHost = detectStaticHost();
+        if (staticHost) {
+          return { url: mappedRemote, source: 'direct' };
+        }
+        return { url: buildProxyUrl(mappedRemote, target, ''), source: 'proxy' };
       }
 
       if (src.includes('audio-ssl.itunes.apple.com')) {
@@ -371,8 +370,10 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return null; // Caller will async-resolve Apple URL
       }
 
-      const base = detectStaticHost() ? CLOUD_PROXY_BASE : '';
-      return { url: buildProxyUrl(src, target, base), source: 'proxy' };
+      if (detectStaticHost()) {
+        return { url: src, source: 'direct' };
+      }
+      return { url: buildProxyUrl(src, target, ''), source: 'proxy' };
     },
     [streamMode, buildProxyUrl]
   );
@@ -419,58 +420,66 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     async (target: CustomTrack) => {
       if (!audioRef.current || !target || !target.audioSrc) return;
       const attemptId = ++playAttemptRef.current;
+      waterfallAttemptRef.current = attemptId;
       setAudioError(null);
       activeTrackRef.current = target;
 
-      const foundIdx = allTracks.findIndex(t => t.id === target.id);
-      if (foundIdx !== -1) {
-        setCurrentTrackIndex(foundIdx);
-      }
+      try {
+        const foundIdx = allTracks.findIndex(t => t.id === target.id);
+        if (foundIdx !== -1) {
+          setCurrentTrackIndex(foundIdx);
+        }
 
-      // 1. Try immediate full-length stream first (/api/music/proxy or explicit mode)
-      const immediate = getImmediatePlayUrl(target);
-      if (immediate) {
-        const result = await attemptAudioUrl(immediate.url, immediate.source, target, attemptId);
+        // 1. Try immediate full-length stream first (/api/music/proxy on dev server, or direct full MP3 on static hosts)
+        const immediate = getImmediatePlayUrl(target);
+        if (immediate) {
+          const result = await attemptAudioUrl(immediate.url, immediate.source, target, attemptId);
+          if (playAttemptRef.current !== attemptId) return;
+          if (result === 'ok') return;
+          if (result === 'gesture') {
+            setAudioError(`Tap Play to start "${target.title}" on your device.`);
+            return;
+          }
+        }
+
+        // 2. Fallback: Direct full-length Archive URL before ever downgrading to a 30s preview
+        const fullRemoteUrl = resolveFullRemoteUrl(target);
+        if (
+          streamMode !== 'apple' &&
+          fullRemoteUrl &&
+          !fullRemoteUrl.includes('audio-ssl.itunes.apple.com') &&
+          immediate?.url !== fullRemoteUrl
+        ) {
+          const directRes = await attemptAudioUrl(fullRemoteUrl, 'direct', target, attemptId);
+          if (playAttemptRef.current !== attemptId) return;
+          if (directRes === 'ok') return;
+          if (directRes === 'gesture') {
+            setAudioError(`Tap Play to start "${target.title}".`);
+            return;
+          }
+        }
+
+        // 3. Last-resort fallback: Apple iTunes CDN preview (only if full-length streams are unreachable or Apple mode chosen)
+        const appleUrl = await resolveAppleCdnUrl(target);
         if (playAttemptRef.current !== attemptId) return;
-        if (result === 'ok') return;
-        if (result === 'gesture') {
-          setAudioError(`Tap Play to start "${target.title}" on your device.`);
-          return;
+
+        if (appleUrl) {
+          const appleResult = await attemptAudioUrl(appleUrl, 'apple', target, attemptId);
+          if (playAttemptRef.current !== attemptId) return;
+          if (appleResult === 'ok') return;
+          if (appleResult === 'gesture') {
+            setAudioError(`Stream ready for "${target.title}" — tap Play!`);
+            return;
+          }
+        }
+
+        setIsPlaying(false);
+        setAudioError(`Could not stream "${target.title}". Tap Play / Retry to try again.`);
+      } finally {
+        if (waterfallAttemptRef.current === attemptId) {
+          waterfallAttemptRef.current = null;
         }
       }
-
-      // 2. Fallback: Direct full-length Archive URL before ever downgrading to a 30s preview
-      const fullRemoteUrl = resolveFullRemoteUrl(target);
-      if (
-        streamMode !== 'apple' &&
-        fullRemoteUrl &&
-        !fullRemoteUrl.includes('audio-ssl.itunes.apple.com')
-      ) {
-        const directRes = await attemptAudioUrl(fullRemoteUrl, 'direct', target, attemptId);
-        if (playAttemptRef.current !== attemptId) return;
-        if (directRes === 'ok') return;
-        if (directRes === 'gesture') {
-          setAudioError(`Tap Play to start "${target.title}".`);
-          return;
-        }
-      }
-
-      // 3. Last-resort fallback: Apple iTunes CDN preview (only if full-length streams are blocked/unreachable or Apple mode chosen)
-      const appleUrl = await resolveAppleCdnUrl(target);
-      if (playAttemptRef.current !== attemptId) return;
-
-      if (appleUrl) {
-        const appleResult = await attemptAudioUrl(appleUrl, 'apple', target, attemptId);
-        if (playAttemptRef.current !== attemptId) return;
-        if (appleResult === 'ok') return;
-        if (appleResult === 'gesture') {
-          setAudioError(`Stream ready for "${target.title}" — tap Play!`);
-          return;
-        }
-      }
-
-      setIsPlaying(false);
-      setAudioError(`Could not stream "${target.title}". Tap Retry Full Audio to try again.`);
     },
     [allTracks, streamMode, getImmediatePlayUrl, resolveFullRemoteUrl, attemptAudioUrl, resolveAppleCdnUrl]
   );
@@ -691,6 +700,10 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           if (audio.error && audio.error.code === 1) {
             return;
           }
+          // Let playTrack's active fallback waterfall (proxy -> direct -> apple) complete without racing audio.src
+          if (waterfallAttemptRef.current !== null) {
+            return;
+          }
 
           const activeTrack = activeTrackRef.current || currentTrack;
           if (!activeTrack) return;
@@ -698,26 +711,15 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           const attemptId = playAttemptRef.current;
           const fullRemoteUrl = resolveFullRemoteUrl(activeTrack);
 
-          // 1. If proxy URL errored, try direct full-length URL before falling back to 30s preview
+          // 1. If proxy URL errored unexpectedly during playback, recover to direct full-length stream first
           if (
             audio.src.includes('/api/music/proxy') &&
             fullRemoteUrl &&
             !fullRemoteUrl.includes('audio-ssl.itunes.apple.com')
           ) {
-            audio.src = fullRemoteUrl;
-            setActiveStreamSource('direct');
-            audio.load();
-            if (isPlayingRef.current) {
-              try {
-                await audio.play();
-                if (playAttemptRef.current === attemptId) {
-                  setIsPlaying(true);
-                  setAudioError(null);
-                }
-                return;
-              } catch {}
-            }
-            return;
+            const directRes = await attemptAudioUrl(fullRemoteUrl, 'direct', activeTrack, attemptId);
+            if (playAttemptRef.current !== attemptId) return;
+            if (directRes === 'ok') return;
           }
 
           // 2. Last-resort fallback onto Apple iTunes CDN preview
@@ -726,22 +728,13 @@ export const MusicProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             if (playAttemptRef.current !== attemptId) return;
 
             if (appleUrl && audio.src !== appleUrl) {
-              audio.src = appleUrl;
-              setActiveStreamSource('apple');
-              audio.load();
-              if (isPlayingRef.current) {
-                audio
-                  .play()
-                  .then(() => {
-                    setIsPlaying(true);
-                    setAudioError(null);
-                  })
-                  .catch(() => {
-                    setIsPlaying(false);
-                    setAudioError(`Stream ready for "${activeTrack.title}" — tap Play!`);
-                  });
+              const appleRes = await attemptAudioUrl(appleUrl, 'apple', activeTrack, attemptId);
+              if (playAttemptRef.current !== attemptId) return;
+              if (appleRes === 'ok') return;
+              if (appleRes === 'gesture') {
+                setAudioError(`Stream ready for "${activeTrack.title}" — tap Play!`);
+                return;
               }
-              return;
             }
           }
 
