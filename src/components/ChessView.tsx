@@ -1079,10 +1079,10 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
   const createOnlineViaFirestore = useCallback(async () => {
     setOnlineError(null);
     setOnlineAuthNeeded(false);
-    setWsStatus('connecting');
     pendingOnlineMoveRef.current = null;
     closeWebSocket();
     closeFirestoreRoom();
+    setWsStatus('connecting');
     activeTransportRef.current = 'firestore';
 
     try {
@@ -1125,10 +1125,10 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
     async (cleanCode: string) => {
       setOnlineError(null);
       setOnlineAuthNeeded(false);
-      setWsStatus('connecting');
       pendingOnlineMoveRef.current = null;
       closeWebSocket();
       closeFirestoreRoom();
+      setWsStatus('connecting');
       activeTransportRef.current = 'firestore';
 
       try {
@@ -1368,7 +1368,9 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
   const handleGoogleSignInForOnline = async () => {
     setOnlineSigningIn(true);
     setOnlineError(null);
-    const shouldForcePopup = forcePopupOnRetryRef.current;
+    const shouldForcePopup =
+      forcePopupOnRetryRef.current ||
+      Boolean(auth.currentUser && !auth.currentUser.isAnonymous);
     try {
       await signInGoogleForChess(shouldForcePopup);
       setOnlineAuthNeeded(false);

@@ -465,10 +465,6 @@ async function verifyCurrentChessUserToken(): Promise<string | null> {
 }
 
 export async function ensureChessFirebaseUid(): Promise<string> {
-  const existingUid = await verifyCurrentChessUserToken();
-  if (existingUid) {
-    return existingUid;
-  }
   await waitForAuthReady();
   const readyUid = await verifyCurrentChessUserToken();
   if (readyUid) {
@@ -516,6 +512,7 @@ export async function signInGoogleForChess(forcePopup = false): Promise<string> 
       }
     }
     const cred = await signInWithPopup(auth, googleProvider);
+    await cred.user.getIdToken(true);
     markRememberedLogin({
       uid: cred.user.uid,
       displayName: cred.user.displayName,

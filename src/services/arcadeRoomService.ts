@@ -366,10 +366,6 @@ async function verifyCurrentArcadeUserToken(): Promise<string | null> {
 }
 
 export async function ensureArcadeFirebaseUid(): Promise<string> {
-  const existingUid = await verifyCurrentArcadeUserToken();
-  if (existingUid) {
-    return existingUid;
-  }
   await waitForAuthReady();
   const readyUid = await verifyCurrentArcadeUserToken();
   if (readyUid) {
@@ -416,6 +412,7 @@ export async function signInGoogleForArcade(forcePopup = false): Promise<string>
       }
     }
     const cred = await signInWithPopup(auth, googleProvider);
+    await cred.user.getIdToken(true);
     markRememberedLogin({
       uid: cred.user.uid,
       displayName: cred.user.displayName,

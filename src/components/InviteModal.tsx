@@ -18,7 +18,8 @@ import { useAuth } from '../context/AuthContext';
 import { useNotifications } from '../context/NotificationContext';
 import { ThemeConfig, THEMES } from '../services/themeStore';
 import { AVATAR_PRESETS } from '../services/cloudSaveService';
-import { auth, formatFriendlyFirestoreError, isFirestorePermissionError } from '../services/firebase';
+import { doc, getDoc } from 'firebase/firestore';
+import { auth, db, formatFriendlyFirestoreError, isFirestorePermissionError } from '../services/firebase';
 import { ARCADE_GAMES, ArcadeGameMeta, ArcadeGameType, getArcadeGameMeta } from '../utils/arcadeEngines';
 import { createFirestoreChessRoom, signInGoogleForChess } from '../services/chessRoomService';
 import { createFirestoreArcadeRoom, signInGoogleForArcade } from '../services/arcadeRoomService';
@@ -218,8 +219,20 @@ export const InviteModal: React.FC<InviteModalProps> = ({
   const border = activeTheme.border || 'rgba(255,255,255,0.12)';
 
   const handleSendInvite = async (recipient: InviteRecipient) => {
-    if (!isFirebaseAuthenticated) {
-      setFeedback({ kind: 'error', text: 'Sign in with Google first to send game invites.' });
+    const activeUid = auth.currentUser?.uid || myUid;
+    const activeAuthenticated = Boolean(
+      activeUid &&
+        auth.currentUser &&
+        auth.currentUser.uid === activeUid &&
+        !auth.currentUser.isAnonymous
+    );
+    if (!activeAuthenticated) {
+      setFeedback({
+        kind: 'error',
+        text: 'Sign in with Google first to send game invites.',
+        authNeeded: true,
+        retryTarget: recipient
+      });
       return;
     }
 
@@ -228,12 +241,23 @@ export const InviteModal: React.FC<InviteModalProps> = ({
     let stage: 'room' | 'invite' = 'room';
     let newlyCreatedCode = '';
     try {
-      let roomCode = reuseActiveRoom && matchingActiveRoomCode ? matchingActiveRoomCode : '';
+      let roomCode = '';
+      if (reuseActiveRoom && matchingActiveRoomCode) {
+        try {
+          const coll = selectedGame.gameKind === 'chess' ? 'chessRooms' : 'arcadeRooms';
+          const existingSnap = await getDoc(doc(db, coll, matchingActiveRoomCode));
+          if (existingSnap.exists() && existingSnap.data()?.status !== 'finished') {
+            roomCode = matchingActiveRoomCode;
+          }
+        } catch {
+          // Fall back to creating a fresh room if active room check fails
+        }
+      }
 
       if (!roomCode) {
         if (selectedGame.gameKind === 'chess') {
           const created = await createFirestoreChessRoom({
-            playerId: myUid,
+            playerId: activeUid,
             playerName: myDisplayName,
             preferredColor: 'w',
             timeControlId: 'none'
@@ -242,7 +266,7 @@ export const InviteModal: React.FC<InviteModalProps> = ({
         } else {
           const created = await createFirestoreArcadeRoom({
             gameType: selectedGame.gameType as ArcadeGameType,
-            playerId: myUid,
+            playerId: activeUid,
             playerName: myDisplayName,
             preferredSeat: 'p1'
           });
@@ -253,7 +277,7 @@ export const InviteModal: React.FC<InviteModalProps> = ({
 
       stage = 'invite';
       await sendGameInvite({
-        fromUid: myUid,
+        fromUid: activeUid,
         fromName: myDisplayName,
         fromAvatarId: myAvatarId,
         toUid: recipient.uid,
@@ -267,7 +291,7 @@ export const InviteModal: React.FC<InviteModalProps> = ({
       // Notify recipient in chat as well (non-blocking if thread creation fails)
       void sendDirectMessage({
         myProfile: {
-          userId: myUid,
+          userId: activeUid,
           displayName: myDisplayName,
           avatarId: myAvatarId
         },
@@ -317,12 +341,14 @@ export const InviteModal: React.FC<InviteModalProps> = ({
   const handleRefreshAndRetry = async () => {
     if (!feedback?.retryTarget || isRefreshingAuth) return;
     const retryTarget = feedback.retryTarget;
+    const shouldForcePopup =
+      forcePopupNext || Boolean(auth.currentUser && !auth.currentUser.isAnonymous);
     setIsRefreshingAuth(true);
     try {
       if (selectedGame.gameKind === 'chess') {
-        await signInGoogleForChess(forcePopupNext);
+        await signInGoogleForChess(shouldForcePopup);
       } else {
-        await signInGoogleForArcade(forcePopupNext);
+        await signInGoogleForArcade(shouldForcePopup);
       }
       setForcePopupNext(true);
       await handleSendInvite(retryTarget);

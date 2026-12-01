@@ -492,10 +492,10 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
     async (targetGame: ArcadeGameType) => {
       setOnlineError(null);
       setOnlineAuthNeeded(false);
-      setConnStatus('connecting');
       pendingMoveRef.current = null;
       closeWs();
       closeFirestore();
+      setConnStatus('connecting');
       activeTransportRef.current = 'firestore';
 
       try {
@@ -530,10 +530,10 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
     async (cleanCode: string) => {
       setOnlineError(null);
       setOnlineAuthNeeded(false);
-      setConnStatus('connecting');
       pendingMoveRef.current = null;
       closeWs();
       closeFirestore();
+      setConnStatus('connecting');
       activeTransportRef.current = 'firestore';
 
       try {
@@ -1063,7 +1063,9 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
   const handleGoogleSignIn = async () => {
     setIsSigningIn(true);
     setOnlineError(null);
-    const shouldForcePopup = forcePopupOnRetryRef.current;
+    const shouldForcePopup =
+      forcePopupOnRetryRef.current ||
+      Boolean(auth.currentUser && !auth.currentUser.isAnonymous);
     try {
       await signInGoogleForArcade(shouldForcePopup);
       setOnlineAuthNeeded(false);

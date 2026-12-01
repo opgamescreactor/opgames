@@ -60,9 +60,10 @@ function createAuthInstance(): Auth {
   }
 }
 
-// CRITICAL: Must use firestoreDatabaseId specified in firebase-applet-config.json
-export const db = createFirestoreInstance();
+// CRITICAL: Initialize Auth before Firestore so auth-internal provider is ready immediately;
+// must use firestoreDatabaseId specified in firebase-applet-config.json
 export const auth = createAuthInstance();
+export const db = createFirestoreInstance();
 export const googleProvider = new GoogleAuthProvider();
 
 const FB_AUTH_IDB_NAME = 'firebaseLocalStorageDb';
@@ -296,7 +297,7 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
     operationType,
     path
   };
-  console.warn('Firestore notice:', errInfo.error, operationType, path);
+  console.error('Firestore Error:', JSON.stringify(errInfo));
   throw new Error(JSON.stringify(errInfo));
 }
 
