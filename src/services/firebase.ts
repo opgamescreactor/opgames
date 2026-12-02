@@ -18,6 +18,8 @@ import {
 import { 
   getFirestore,
   initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
   Firestore,
   doc, 
   getDocFromServer, 
@@ -37,11 +39,22 @@ function createFirestoreInstance(): Firestore {
   try {
     return initializeFirestore(
       app,
-      { experimentalForceLongPolling: true },
+      {
+        localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
+        experimentalForceLongPolling: true
+      },
       firebaseConfig.firestoreDatabaseId
     );
   } catch {
-    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+    try {
+      return initializeFirestore(
+        app,
+        { experimentalForceLongPolling: true },
+        firebaseConfig.firestoreDatabaseId
+      );
+    } catch {
+      return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+    }
   }
 }
 
@@ -331,6 +344,28 @@ export function extractRawErrorMessage(err: unknown): string {
   return extractFirestoreErrorDetails(err).error;
 }
 
+let quotaCooldownUntilMs = 0;
+
+export function markFirestoreQuotaCooldown(durationMs = 5 * 60 * 1000): void {
+  quotaCooldownUntilMs = Math.max(quotaCooldownUntilMs, Date.now() + durationMs);
+}
+
+export function isFirestoreQuotaCooldownActive(): boolean {
+  return Date.now() < quotaCooldownUntilMs;
+}
+
+export function isFirestoreQuotaError(err: unknown): boolean {
+  const code = (err as { code?: string } | null)?.code;
+  if (code === 'resource-exhausted') return true;
+  const lower = extractFirestoreErrorDetails(err).error.toLowerCase();
+  return (
+    lower.includes('resource-exhausted') ||
+    lower.includes('quota limit exceeded') ||
+    lower.includes('quota exceeded') ||
+    lower.includes('free daily read units')
+  );
+}
+
 export function isFirestorePermissionError(err: unknown): boolean {
   const code = (err as { code?: string } | null)?.code;
   if (code === 'permission-denied') return true;
@@ -359,6 +394,10 @@ export function formatFriendlyFirestoreError(
   err: unknown,
   fallback = 'Syncing with room — please try again.'
 ): string {
+  if (isFirestoreQuotaError(err)) {
+    markFirestoreQuotaCooldown();
+    return 'Daily cloud database quota reached — local saves and offline play keep working automatically.';
+  }
   const { error: raw, path } = extractFirestoreErrorDetails(err);
   const lower = raw.toLowerCase();
   const pathLower = path.toLowerCase();
@@ -377,7 +416,7 @@ export function formatFriendlyFirestoreError(
     if (pathLower.includes('parties') || pathLower.includes('partyinvites')) {
       return 'Could not update party or send party invite — please sign in again or retry.';
     }
-    if (pathLower.includes('chatthreads') || pathLower.includes('chatmessages')) {
+    if (pathLower.includes('chatthreads') || pathLower.includes('chatmessages') || pathLower.includes('groupchats')) {
       return 'Could not send chat message due to permissions — please sign in again or retry.';
     }
     return 'Could not complete action due to room or account permissions — please sign in again or retry.';
@@ -400,38 +439,61 @@ export function formatFriendlyFirestoreError(
   return raw;
 }
 
-// CRITICAL CONSTRAINT: Test connection on app startup
+const SESSION_CONN_FLAG = 'owen_fb_conn_checked_v1';
+
+// Lightweight connection check — runs at most once per browser session to avoid redundant server reads
 export async function testConnection(): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return false;
   }
+  if (isFirestoreQuotaCooldownActive()) {
+    return false;
+  }
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
+    try {
+      sessionStorage.setItem(SESSION_CONN_FLAG, '1');
+    } catch {}
     return true;
   } catch (error) {
+    if (isFirestoreQuotaError(error)) {
+      markFirestoreQuotaCooldown();
+      return false;
+    }
     const code = (error as { code?: string } | null)?.code;
     const message = error instanceof Error ? error.message : String(error || '');
     if (code === 'unavailable' || message.includes('the client is offline')) {
       console.warn('Firestore client is temporarily offline or network restricted.');
       return false;
     }
-    // Permissions error or non-existent doc is expected for 'test/connection'
+    try {
+      sessionStorage.setItem(SESSION_CONN_FLAG, '1');
+    } catch {}
     return true;
   }
 }
 
-// Auto-run connection check quietly after auth/network settle on initial app boot
 if (typeof window !== 'undefined') {
-  const scheduleConnectionCheck = () => {
-    void waitForAuthReady().then(() => {
-      setTimeout(() => {
-        testConnection().catch(() => {});
-      }, 300);
-    });
-  };
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-    window.addEventListener('online', scheduleConnectionCheck, { once: true });
-  } else {
-    scheduleConnectionCheck();
+  const alreadyChecked = (() => {
+    try {
+      return sessionStorage.getItem(SESSION_CONN_FLAG) === '1';
+    } catch {
+      return false;
+    }
+  })();
+
+  if (!alreadyChecked) {
+    const scheduleConnectionCheck = () => {
+      void waitForAuthReady().then(() => {
+        setTimeout(() => {
+          testConnection().catch(() => {});
+        }, 1200);
+      });
+    };
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      window.addEventListener('online', scheduleConnectionCheck, { once: true });
+    } else {
+      scheduleConnectionCheck();
+    }
   }
 }

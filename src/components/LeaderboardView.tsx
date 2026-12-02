@@ -6,6 +6,7 @@ import {
   Gamepad2,
   History,
   Medal,
+  RefreshCw,
   Swords,
   Trophy,
   Users
@@ -22,6 +23,8 @@ import {
   LeaderboardProfile,
   MatchRecordDoc,
   ensureMyLeaderboardProfile,
+  fetchLeaderboardProfilesCached,
+  fetchRecentMatchRecordsCached,
   subscribeLeaderboardProfiles,
   subscribeRecentMatchRecords
 } from '../services/leaderboardService';
@@ -67,6 +70,25 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({ activeTheme })
   const [profiles, setProfiles] = useState<LeaderboardProfile[]>([]);
   const [recentMatches, setRecentMatches] = useState<MatchRecordDoc[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+
+  const handleManualRefresh = async () => {
+    if (!isSignedIn || !myUid || isRefreshing) return;
+    setIsRefreshing(true);
+    try {
+      const [nextProfiles, nextMatches] = await Promise.all([
+        fetchLeaderboardProfilesCached(60, true),
+        fetchRecentMatchRecordsCached(25, true)
+      ]);
+      setProfiles(nextProfiles);
+      setRecentMatches(nextMatches);
+      setLoadError(null);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Could not refresh leaderboard.');
+    } finally {
+      setIsRefreshing(false);
+    }
+  };
 
   // Ensure signed-in user is registered on the leaderboard and display name stays fresh
   useEffect(() => {
@@ -176,6 +198,19 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({ activeTheme })
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {isSignedIn && (
+              <button
+                type="button"
+                disabled={isRefreshing}
+                onClick={() => void handleManualRefresh()}
+                className="px-3 py-2 rounded-xl border text-xs font-extrabold text-slate-200 hover:bg-white/10 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                style={{ backgroundColor: activeTheme.bgSecondary, borderColor: activeTheme.border }}
+                title="Refresh standings"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+                <span>Refresh</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => navigateSpace('chess')}

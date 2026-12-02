@@ -19,6 +19,7 @@ export const NotificationToasts: React.FC<NotificationToastsProps> = ({
     toasts,
     dismissToast,
     openChatWithPeer,
+    openGroupChat,
     openGameRoom,
     acceptGameInvite,
     declineGameInvite
@@ -31,6 +32,7 @@ export const NotificationToasts: React.FC<NotificationToastsProps> = ({
       {toasts.map(toast => {
         const isInvite = toast.kind === 'invite' && toast.invite;
         const isChat = toast.kind === 'chat' && toast.chatTarget;
+        const isGroupChat = toast.kind === 'chat' && toast.groupId;
         const isTurn = toast.kind === 'turn' && toast.targetSpace;
 
         const accent =
@@ -58,7 +60,9 @@ export const NotificationToasts: React.FC<NotificationToastsProps> = ({
                   borderColor: `${accent}55`
                 }}
               >
-                {toast.avatarId ? (
+                {toast.emoji ? (
+                  <span>{toast.emoji}</span>
+                ) : toast.avatarId ? (
                   <span>{getAvatarIcon(toast.avatarId)}</span>
                 ) : toast.kind === 'invite' ? (
                   <Gamepad2 className="w-4 h-4" style={{ color: accent }} />
@@ -121,6 +125,21 @@ export const NotificationToasts: React.FC<NotificationToastsProps> = ({
               >
                 <MessageCircle className="w-3.5 h-3.5" />
                 <span>Reply in Chatbox</span>
+              </button>
+            )}
+
+            {isGroupChat && toast.groupId && (
+              <button
+                type="button"
+                onClick={() => {
+                  openGroupChat(toast.groupId!);
+                  dismissToast(toast.id);
+                }}
+                className="w-full py-1.5 px-3 rounded-xl text-black font-extrabold text-[11px] flex items-center justify-center gap-1.5 cursor-pointer hover:brightness-110 transition-all"
+                style={{ backgroundColor: accent }}
+              >
+                <MessageCircle className="w-3.5 h-3.5" />
+                <span>Open Group Chat</span>
               </button>
             )}
 

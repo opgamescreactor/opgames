@@ -47,6 +47,14 @@ function isPermissionDeniedError(err: unknown): boolean {
   );
 }
 
+export function isValidInviteTargetUid(uid: unknown): uid is string {
+  if (typeof uid !== 'string') return false;
+  const clean = uid.trim();
+  if (!clean || clean.length > 128) return false;
+  if (clean.startsWith('local_') || clean.startsWith('guest_')) return false;
+  return /^[a-zA-Z0-9_-]+$/.test(clean);
+}
+
 export async function sendGameInvite(params: {
   fromUid: string;
   fromName: string;
@@ -58,11 +66,13 @@ export async function sendGameInvite(params: {
   gameTitle: string;
   roomCode: string;
 }): Promise<string> {
-  if (!auth.currentUser || auth.currentUser.uid !== params.fromUid) {
-    throw new Error('Sign in with Firebase first to invite friends directly.');
+  const liveUser = auth.currentUser;
+  if (!liveUser || liveUser.uid !== params.fromUid) {
+    throw new Error('Sign in with Google or Firebase first to invite friends directly.');
   }
-  if (!params.toUid || params.toUid === params.fromUid) {
-    throw new Error('Select a friend to invite.');
+  const toUid = String(params.toUid || '').trim();
+  if (!isValidInviteTargetUid(toUid) || toUid === liveUser.uid) {
+    throw new Error('Select a valid online player to invite.');
   }
 
   const cleanRoomCode = String(params.roomCode || '')
@@ -80,12 +90,12 @@ export async function sendGameInvite(params: {
 
   const payload = {
     id: inviteId,
-    fromUid: params.fromUid,
+    fromUid: liveUser.uid,
     fromName: String(params.fromName || 'Player').trim().slice(0, 64) || 'Player',
     fromAvatarId: String(params.fromAvatarId || 'melon_classic').trim().slice(0, 64) || 'melon_classic',
-    toUid: params.toUid,
+    toUid,
     toName: String(params.toName || 'Friend').trim().slice(0, 64) || 'Friend',
-    participantUids: [params.fromUid, params.toUid] as [string, string],
+    participantUids: [liveUser.uid, toUid] as [string, string],
     gameKind: params.gameKind,
     gameType: params.gameType,
     gameTitle: String(params.gameTitle || 'Game').trim().slice(0, 64) || 'Game',
@@ -96,7 +106,7 @@ export async function sendGameInvite(params: {
   };
 
   try {
-    await auth.currentUser.getIdToken();
+    await liveUser.getIdToken();
   } catch {
     throw new Error('Your sign-in session expired. Please sign in again to send game invites.');
   }
@@ -107,7 +117,7 @@ export async function sendGameInvite(params: {
   } catch (err) {
     if (isPermissionDeniedError(err)) {
       try {
-        await auth.currentUser.getIdToken(true);
+        await liveUser.getIdToken(true);
         await setDoc(ref, payload);
         return inviteId;
       } catch (retryErr) {
@@ -174,7 +184,7 @@ export function subscribeMyGameInvites(
   const q = query(
     collection(db, GAME_INVITES_COLLECTION),
     where('participantUids', 'array-contains', myUid),
-    limit(40)
+    limit(15)
   );
 
   return onSnapshot(

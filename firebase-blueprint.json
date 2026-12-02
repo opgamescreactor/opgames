@@ -1679,6 +1679,366 @@
         "updatedAt",
         "unbannedAt"
       ]
+    },
+    "groupChat": {
+      "title": "Group Chat",
+      "description": "Multi-member group conversation supporting text, game invites, and drop-in group voice/video calls",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique group chat identifier",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Group display name",
+          "minLength": 1,
+          "maxLength": 48
+        },
+        "avatarEmoji": {
+          "type": "string",
+          "description": "Group emoji badge",
+          "minLength": 1,
+          "maxLength": 16
+        },
+        "creatorUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of group creator",
+          "maxLength": 128
+        },
+        "memberUids": {
+          "type": "array",
+          "description": "Bounded up to 12 Firebase Auth UIDs belonging to the group"
+        },
+        "members": {
+          "type": "array",
+          "description": "Bounded up to 12 lightweight member summaries ({ uid, displayName, avatarId, friendCode })"
+        },
+        "lastMessageText": {
+          "type": "string",
+          "description": "Preview of most recent group message",
+          "maxLength": 300
+        },
+        "lastMessageSenderUid": {
+          "type": "string",
+          "description": "UID of last message sender or null",
+          "maxLength": 128
+        },
+        "lastMessageSenderName": {
+          "type": "string",
+          "description": "Display name of last message sender or null",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of group creation"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest update"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "avatarEmoji",
+        "creatorUid",
+        "memberUids",
+        "members",
+        "lastMessageText",
+        "lastMessageSenderUid",
+        "lastMessageSenderName",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "groupMessage": {
+      "title": "Group Chat Message",
+      "description": "Message or shared game invite posted inside a group chat",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Message document ID",
+          "maxLength": 128
+        },
+        "groupId": {
+          "type": "string",
+          "description": "Parent group chat ID",
+          "maxLength": 128
+        },
+        "senderUid": {
+          "type": "string",
+          "description": "Sender Firebase Auth UID",
+          "maxLength": 128
+        },
+        "senderName": {
+          "type": "string",
+          "description": "Sender display name",
+          "maxLength": 64
+        },
+        "senderAvatarId": {
+          "type": "string",
+          "description": "Sender avatar preset ID",
+          "maxLength": 64
+        },
+        "memberUids": {
+          "type": "array",
+          "description": "Bounded up to 12 group member UIDs synced atomically from parent group"
+        },
+        "text": {
+          "type": "string",
+          "description": "Message body text",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "inviteGameKind": {
+          "type": "string",
+          "description": "Optional embedded game invite studio kind (chess or arcade) or null",
+          "enum": ["chess", "arcade"],
+          "maxLength": 16
+        },
+        "inviteGameType": {
+          "type": "string",
+          "description": "Optional embedded game type ID or null",
+          "maxLength": 32
+        },
+        "inviteGameTitle": {
+          "type": "string",
+          "description": "Optional embedded game title or null",
+          "maxLength": 64
+        },
+        "inviteRoomCode": {
+          "type": "string",
+          "description": "Optional embedded multiplayer room code or null",
+          "maxLength": 8
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of message creation"
+        }
+      },
+      "required": [
+        "id",
+        "groupId",
+        "senderUid",
+        "senderName",
+        "senderAvatarId",
+        "memberUids",
+        "text",
+        "inviteGameKind",
+        "inviteGameType",
+        "inviteGameTitle",
+        "inviteRoomCode",
+        "createdAt"
+      ]
+    },
+    "groupCall": {
+      "title": "Group Voice/Video Call Room",
+      "description": "Active multi-participant drop-in voice/video call attached to a group chat",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Call room ID matching parent groupId",
+          "maxLength": 128
+        },
+        "groupId": {
+          "type": "string",
+          "description": "Parent group chat ID",
+          "maxLength": 128
+        },
+        "groupName": {
+          "type": "string",
+          "description": "Group name snapshot",
+          "maxLength": 48
+        },
+        "starterUid": {
+          "type": "string",
+          "description": "Firebase Auth UID of member who started or restarted the call",
+          "maxLength": 128
+        },
+        "mode": {
+          "type": "string",
+          "description": "Media mode (audio or video)",
+          "enum": ["audio", "video"],
+          "maxLength": 8
+        },
+        "status": {
+          "type": "string",
+          "description": "Group call lifecycle status",
+          "enum": ["active", "ended"],
+          "maxLength": 16
+        },
+        "memberUids": {
+          "type": "array",
+          "description": "Bounded up to 12 group member UIDs synced from parent group"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of call room creation"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest update"
+        },
+        "endedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when call ended or null"
+        }
+      },
+      "required": [
+        "id",
+        "groupId",
+        "groupName",
+        "starterUid",
+        "mode",
+        "status",
+        "memberUids",
+        "createdAt",
+        "updatedAt",
+        "endedAt"
+      ]
+    },
+    "groupCallParticipant": {
+      "title": "Group Call Participant Presence",
+      "description": "Active audio/video participant state inside a group call",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Participant Firebase Auth UID",
+          "maxLength": 128
+        },
+        "groupId": {
+          "type": "string",
+          "description": "Parent group chat ID",
+          "maxLength": 128
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Participant display name",
+          "maxLength": 64
+        },
+        "avatarId": {
+          "type": "string",
+          "description": "Participant avatar preset ID",
+          "maxLength": 64
+        },
+        "groupMemberUids": {
+          "type": "array",
+          "description": "Bounded up to 12 group member UIDs synced from parent group"
+        },
+        "muted": {
+          "type": "boolean",
+          "description": "Whether microphone is muted"
+        },
+        "cameraOn": {
+          "type": "boolean",
+          "description": "Whether local camera stream is active"
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether user is currently in the call"
+        },
+        "epoch": {
+          "type": "number",
+          "description": "Connection epoch timestamp used to coordinate fresh WebRTC handshakes"
+        },
+        "joinedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when user joined"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server heartbeat timestamp"
+        }
+      },
+      "required": [
+        "uid",
+        "groupId",
+        "displayName",
+        "avatarId",
+        "groupMemberUids",
+        "muted",
+        "cameraOn",
+        "active",
+        "epoch",
+        "joinedAt",
+        "updatedAt"
+      ]
+    },
+    "groupCallSignal": {
+      "title": "Group Call Mesh Signal",
+      "description": "Peer-to-peer WebRTC offer, answer, or ICE candidate routed inside a group call",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique signal document ID",
+          "maxLength": 128
+        },
+        "groupId": {
+          "type": "string",
+          "description": "Parent group chat ID",
+          "maxLength": 128
+        },
+        "fromUid": {
+          "type": "string",
+          "description": "Sender Firebase Auth UID",
+          "maxLength": 128
+        },
+        "toUid": {
+          "type": "string",
+          "description": "Recipient Firebase Auth UID",
+          "maxLength": 128
+        },
+        "participantUids": {
+          "type": "array",
+          "description": "Bounded two-element array [fromUid, toUid]"
+        },
+        "kind": {
+          "type": "string",
+          "description": "Signal type (offer, answer, or ice)",
+          "enum": ["offer", "answer", "ice"],
+          "maxLength": 16
+        },
+        "epoch": {
+          "type": "number",
+          "description": "Sender connection epoch matching offer/answer pair"
+        },
+        "payload": {
+          "type": "string",
+          "description": "Serialized SDP or ICE candidate JSON string",
+          "maxLength": 24000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of signal creation"
+        }
+      },
+      "required": [
+        "id",
+        "groupId",
+        "fromUid",
+        "toUid",
+        "participantUids",
+        "kind",
+        "epoch",
+        "payload",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -1724,6 +2084,18 @@
       },
       "description": "Messages belonging to a direct message conversation"
     },
+    "/groupChats/{groupId}": {
+      "schema": {
+        "$ref": "#/entities/groupChat"
+      },
+      "description": "Multi-member group chats supporting live messaging and game invites"
+    },
+    "/groupChats/{groupId}/messages/{messageId}": {
+      "schema": {
+        "$ref": "#/entities/groupMessage"
+      },
+      "description": "Messages and embedded room invites posted inside a group chat"
+    },
     "/chessRooms/{roomCode}": {
       "schema": {
         "$ref": "#/entities/chessRoom"
@@ -1753,6 +2125,24 @@
         "$ref": "#/entities/callCandidate"
       },
       "description": "Trickle ICE candidates for a WebRTC call session"
+    },
+    "/groupCalls/{groupId}": {
+      "schema": {
+        "$ref": "#/entities/groupCall"
+      },
+      "description": "Active drop-in multi-member voice/video call room tied to a group chat"
+    },
+    "/groupCalls/{groupId}/participants/{participantUid}": {
+      "schema": {
+        "$ref": "#/entities/groupCallParticipant"
+      },
+      "description": "Active media state and presence of participants in a group call"
+    },
+    "/groupCalls/{groupId}/signals/{signalId}": {
+      "schema": {
+        "$ref": "#/entities/groupCallSignal"
+      },
+      "description": "Targeted WebRTC mesh offers, answers, and ICE candidates between group call peers"
     },
     "/leaderboardProfiles/{userId}": {
       "schema": {

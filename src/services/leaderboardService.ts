@@ -3,8 +3,8 @@ import {
   collection,
   doc,
   getDoc,
+  getDocs,
   limit,
-  onSnapshot,
   query,
   runTransaction,
   serverTimestamp,
@@ -12,7 +12,15 @@ import {
   updateDoc,
   where
 } from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import {
+  auth,
+  db,
+  formatFriendlyFirestoreError,
+  handleFirestoreError,
+  isFirestoreQuotaCooldownActive,
+  isFirestoreQuotaError,
+  OperationType
+} from './firebase';
 
 export const LEADERBOARD_PROFILES_COLLECTION = 'leaderboardProfiles';
 export const MATCH_RECORDS_COLLECTION = 'matchRecords';
@@ -435,39 +443,105 @@ export async function settleOnlinePvpMatchElo(params: {
   }
 }
 
-export function subscribeLeaderboardProfiles(
-  maxCount: number,
-  onUpdate: (profiles: LeaderboardProfile[]) => void,
-  onError?: (err: Error) => void
-): () => void {
-  const path = LEADERBOARD_PROFILES_COLLECTION;
+let cachedLbProfiles: LeaderboardProfile[] = [];
+let cachedLbProfilesAt = 0;
+let cachedMatchRecords: MatchRecordDoc[] = [];
+let cachedMatchRecordsAt = 0;
+const LEADERBOARD_CACHE_TTL_MS = 2 * 60 * 1000;
+
+export async function fetchLeaderboardProfilesCached(
+  maxCount = 60,
+  force = false
+): Promise<LeaderboardProfile[]> {
+  if (!force && cachedLbProfiles.length > 0 && Date.now() - cachedLbProfilesAt < LEADERBOARD_CACHE_TTL_MS) {
+    return cachedLbProfiles;
+  }
+  if (isFirestoreQuotaCooldownActive()) {
+    return cachedLbProfiles;
+  }
   const q = query(
     collection(db, LEADERBOARD_PROFILES_COLLECTION),
     where('isListed', '==', true),
     limit(maxCount)
   );
-  return onSnapshot(
-    q,
-    (snap) => {
-      const list: LeaderboardProfile[] = [];
-      snap.forEach((docSnap) => {
-        const d = docSnap.data() as LeaderboardProfile;
-        if (d && d.userId) list.push(d);
-      });
-      onUpdate(list);
-    },
-    (err) => {
-      if (isPermissionDeniedError(err)) {
-        try {
-          handleFirestoreError(err, OperationType.LIST, path);
-        } catch (wrapped) {
-          onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
-          return;
-        }
-      }
-      onError?.(err instanceof Error ? err : new Error(String(err)));
+  try {
+    const snap = await getDocs(q);
+    const list: LeaderboardProfile[] = [];
+    snap.forEach((docSnap) => {
+      const d = docSnap.data() as LeaderboardProfile;
+      if (d && d.userId) list.push(d);
+    });
+    cachedLbProfiles = list;
+    cachedLbProfilesAt = Date.now();
+    return list;
+  } catch (err) {
+    if (isFirestoreQuotaError(err)) {
+      throw new Error(formatFriendlyFirestoreError(err));
     }
+    if (isPermissionDeniedError(err)) {
+      handleFirestoreError(err, OperationType.LIST, LEADERBOARD_PROFILES_COLLECTION);
+    }
+    throw err;
+  }
+}
+
+export async function fetchRecentMatchRecordsCached(
+  maxCount = 25,
+  force = false
+): Promise<MatchRecordDoc[]> {
+  if (!force && cachedMatchRecords.length > 0 && Date.now() - cachedMatchRecordsAt < LEADERBOARD_CACHE_TTL_MS) {
+    return cachedMatchRecords;
+  }
+  if (isFirestoreQuotaCooldownActive()) {
+    return cachedMatchRecords;
+  }
+  const q = query(
+    collection(db, MATCH_RECORDS_COLLECTION),
+    where('isPublic', '==', true),
+    limit(maxCount)
   );
+  try {
+    const snap = await getDocs(q);
+    const list: MatchRecordDoc[] = [];
+    snap.forEach((docSnap) => {
+      const d = docSnap.data() as MatchRecordDoc;
+      if (d && d.id) list.push(d);
+    });
+    list.sort((a, b) => {
+      const msA = (a.createdAt as Timestamp | undefined)?.toMillis?.() ?? 0;
+      const msB = (b.createdAt as Timestamp | undefined)?.toMillis?.() ?? 0;
+      return msB - msA;
+    });
+    cachedMatchRecords = list;
+    cachedMatchRecordsAt = Date.now();
+    return list;
+  } catch (err) {
+    if (isFirestoreQuotaError(err)) {
+      return cachedMatchRecords;
+    }
+    if (isPermissionDeniedError(err)) {
+      handleFirestoreError(err, OperationType.LIST, MATCH_RECORDS_COLLECTION);
+    }
+    throw err;
+  }
+}
+
+export function subscribeLeaderboardProfiles(
+  maxCount: number,
+  onUpdate: (profiles: LeaderboardProfile[]) => void,
+  onError?: (err: Error) => void
+): () => void {
+  let active = true;
+  void fetchLeaderboardProfilesCached(Math.min(maxCount, 60))
+    .then((list) => {
+      if (active) onUpdate(list);
+    })
+    .catch((err) => {
+      if (active) onError?.(err instanceof Error ? err : new Error(String(err)));
+    });
+  return () => {
+    active = false;
+  };
 }
 
 export function subscribeRecentMatchRecords(
@@ -475,37 +549,15 @@ export function subscribeRecentMatchRecords(
   onUpdate: (records: MatchRecordDoc[]) => void,
   onError?: (err: Error) => void
 ): () => void {
-  const path = MATCH_RECORDS_COLLECTION;
-  const q = query(
-    collection(db, MATCH_RECORDS_COLLECTION),
-    where('isPublic', '==', true),
-    limit(maxCount)
-  );
-  return onSnapshot(
-    q,
-    (snap) => {
-      const list: MatchRecordDoc[] = [];
-      snap.forEach((docSnap) => {
-        const d = docSnap.data() as MatchRecordDoc;
-        if (d && d.id) list.push(d);
-      });
-      list.sort((a, b) => {
-        const msA = (a.createdAt as Timestamp | undefined)?.toMillis?.() ?? 0;
-        const msB = (b.createdAt as Timestamp | undefined)?.toMillis?.() ?? 0;
-        return msB - msA;
-      });
-      onUpdate(list);
-    },
-    (err) => {
-      if (isPermissionDeniedError(err)) {
-        try {
-          handleFirestoreError(err, OperationType.LIST, path);
-        } catch (wrapped) {
-          onError?.(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
-          return;
-        }
-      }
-      onError?.(err instanceof Error ? err : new Error(String(err)));
-    }
-  );
+  let active = true;
+  void fetchRecentMatchRecordsCached(Math.min(maxCount, 25))
+    .then((list) => {
+      if (active) onUpdate(list);
+    })
+    .catch((err) => {
+      if (active) onError?.(err instanceof Error ? err : new Error(String(err)));
+    });
+  return () => {
+    active = false;
+  };
 }

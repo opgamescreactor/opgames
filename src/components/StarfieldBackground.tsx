@@ -1,26 +1,15 @@
 import React, { useEffect, useRef } from 'react';
 
-interface Star {
+interface BokehParticle {
   x: number;
   y: number;
   radius: number;
   baseAlpha: number;
-  twinkleSpeed: number;
-  twinklePhase: number;
+  pulseSpeed: number;
+  pulsePhase: number;
   vx: number;
   vy: number;
-  color: string;
-}
-
-interface ShootingStar {
-  x: number;
-  y: number;
-  length: number;
-  speed: number;
-  angle: number;
-  alpha: number;
-  decay: number;
-  color: string;
+  rgb: [number, number, number];
 }
 
 interface StarfieldBackgroundProps {
@@ -31,14 +20,38 @@ interface StarfieldBackgroundProps {
   paused?: boolean;
 }
 
+function hexToRgb(color: string): [number, number, number] {
+  const clean = (color || '').trim().replace('#', '');
+  if (clean.length === 3) {
+    return [
+      parseInt(clean[0] + clean[0], 16) || 167,
+      parseInt(clean[1] + clean[1], 16) || 243,
+      parseInt(clean[2] + clean[2], 16) || 208
+    ];
+  }
+  if (clean.length >= 6) {
+    const r = parseInt(clean.slice(0, 2), 16);
+    const g = parseInt(clean.slice(2, 4), 16);
+    const b = parseInt(clean.slice(4, 6), 16);
+    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+      return [r, g, b];
+    }
+  }
+  return [167, 243, 208];
+}
+
 export const StarfieldBackground: React.FC<StarfieldBackgroundProps> = ({
   speedMultiplier = 1,
   densityMultiplier = 1,
-  shootingStarsEnabled = true,
+  shootingStarsEnabled = false,
   starColors: customStarColors,
   paused = false
 }) => {
+  void shootingStarsEnabled;
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  const primaryColor = (customStarColors && customStarColors[0]) || '#10b981';
+  const secondaryColor = (customStarColors && customStarColors[1]) || '#38bdf8';
 
   useEffect(() => {
     if (paused) return;
@@ -46,161 +59,167 @@ export const StarfieldBackground: React.FC<StarfieldBackgroundProps> = ({
     const canvas = canvasRef.current;
     if (!canvas) return;
 
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { alpha: true });
     if (!ctx) return;
 
-    let animationFrameId: number;
-    let width = (canvas.width = window.innerWidth);
-    let height = (canvas.height = window.innerHeight);
+    const motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+    let reduceMotion = motionQuery.matches;
 
-    // Resize handler
-    const handleResize = () => {
-      if (!canvas) return;
-      width = canvas.width = window.innerWidth;
-      height = canvas.height = window.innerHeight;
-      initStars();
-    };
-    window.addEventListener('resize', handleResize);
+    let animationFrameId: number | null = null;
+    let width = window.innerWidth;
+    let height = window.innerHeight;
+    let dpr = Math.min(window.devicePixelRatio || 1, 1.5);
 
-    // Star color palette (supports custom theme star colors)
-    const defaultStarColors = [
-      '#ffffff',
-      '#e2e8f0',
-      '#a7f3d0',
-      '#6ee7b7',
-      '#bae6fd'
-    ];
-    const starColors = (customStarColors && customStarColors.length > 0) ? customStarColors : defaultStarColors;
+    const paletteRaw =
+      customStarColors && customStarColors.length > 0
+        ? customStarColors
+        : ['#e2e8f0', '#a7f3d0', '#6ee7b7', '#bae6fd'];
+    const paletteRgb = paletteRaw.map(hexToRgb);
 
-    let stars: Star[] = [];
-    // Lightweight count: 40-75 stars max (anti-bloat, ultra smooth on Chromebooks)
-    const starCount = Math.max(35, Math.min(80, Math.floor(50 * densityMultiplier)));
+    let particles: BokehParticle[] = [];
+    const particleCount = Math.max(22, Math.min(38, Math.round(28 * densityMultiplier)));
 
-    function initStars() {
-      stars = [];
-      for (let i = 0; i < starCount; i++) {
-        stars.push({
+    const initParticles = () => {
+      particles = [];
+      for (let i = 0; i < particleCount; i++) {
+        const angle = Math.random() * Math.PI * 2;
+        const speed = (0.04 + Math.random() * 0.09) * Math.max(0.35, Math.min(1.6, speedMultiplier));
+        particles.push({
           x: Math.random() * width,
           y: Math.random() * height,
-          radius: Math.random() < 0.85 ? 0.9 : 1.4,
-          baseAlpha: Math.random() * 0.5 + 0.25,
-          twinkleSpeed: Math.random() * 0.03 + 0.01,
-          twinklePhase: Math.random() * Math.PI * 2,
-          vx: (Math.random() - 0.5) * 0.1 * speedMultiplier,
-          vy: -(Math.random() * 0.15 + 0.05) * speedMultiplier,
-          color: starColors[Math.floor(Math.random() * starColors.length)]
+          radius: 1.4 + Math.random() * 2.2,
+          baseAlpha: 0.1 + Math.random() * 0.16,
+          pulseSpeed: 0.004 + Math.random() * 0.008,
+          pulsePhase: Math.random() * Math.PI * 2,
+          vx: Math.cos(angle) * speed,
+          vy: (Math.sin(angle) * speed) - 0.03 * speedMultiplier,
+          rgb: paletteRgb[i % paletteRgb.length]
         });
-      }
-    }
-
-    initStars();
-
-    let shootingStars: ShootingStar[] = [];
-    let nextShootingStarTime = Date.now() + Math.random() * 5000 + 4000;
-
-    const maybeSpawnShootingStar = (now: number) => {
-      if (!shootingStarsEnabled) return;
-      if (now >= nextShootingStarTime && shootingStars.length < 2) {
-        const angle = (Math.PI / 4) + (Math.random() - 0.5) * 0.2;
-        shootingStars.push({
-          x: Math.random() * (width * 0.8),
-          y: Math.random() * (height * 0.3),
-          length: Math.random() * 60 + 50,
-          speed: Math.random() * 5 + 6 * speedMultiplier,
-          angle,
-          alpha: 0.9,
-          decay: Math.random() * 0.025 + 0.02,
-          color: Math.random() < 0.6 ? '#6ee7b7' : '#ffffff'
-        });
-        nextShootingStarTime = now + Math.random() * 8000 + 6000;
       }
     };
 
-    // Animation Loop
-    let isVisible = true;
-    const handleVisibilityChange = () => {
-      isVisible = !document.hidden;
+    const syncCanvasSize = () => {
+      width = window.innerWidth;
+      height = window.innerHeight;
+      dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      canvas.width = Math.max(1, Math.floor(width * dpr));
+      canvas.height = Math.max(1, Math.floor(height * dpr));
+      canvas.style.width = `${width}px`;
+      canvas.style.height = `${height}px`;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     };
-    document.addEventListener('visibilitychange', handleVisibilityChange);
 
-    const render = () => {
-      if (!isVisible) {
-        animationFrameId = requestAnimationFrame(render);
-        return;
-      }
+    syncCanvasSize();
+    initParticles();
 
+    const handleResize = () => {
+      syncCanvasSize();
+      initParticles();
+      if (reduceMotion) drawFrame(1, false);
+    };
+    window.addEventListener('resize', handleResize, { passive: true });
+
+    let lastTime = performance.now();
+
+    const drawFrame = (dtScale: number, animate: boolean) => {
       ctx.clearRect(0, 0, width, height);
 
-      // Render crisp stars without expensive shadowBlur
-      for (let i = 0; i < stars.length; i++) {
-        const s = stars[i];
+      for (let i = 0; i < particles.length; i++) {
+        const p = particles[i];
 
-        s.twinklePhase += s.twinkleSpeed;
-        const currentAlpha = Math.max(0.15, Math.min(0.9, s.baseAlpha + Math.sin(s.twinklePhase) * 0.35));
+        if (animate) {
+          p.pulsePhase += p.pulseSpeed * dtScale;
+          p.x += (p.vx + Math.sin(p.pulsePhase * 0.7) * 0.03) * dtScale;
+          p.y += (p.vy + Math.cos(p.pulsePhase * 0.6) * 0.025) * dtScale;
 
-        s.x += s.vx;
-        s.y += s.vy;
+          if (p.x < -20) p.x = width + 20;
+          else if (p.x > width + 20) p.x = -20;
+          if (p.y < -20) p.y = height + 20;
+          else if (p.y > height + 20) p.y = -20;
+        }
 
-        if (s.x < 0) s.x = width;
-        if (s.x > width) s.x = 0;
-        if (s.y < 0) s.y = height;
-        if (s.y > height) s.y = 0;
+        const shimmer = 0.68 + 0.32 * Math.sin(p.pulsePhase);
+        const alpha = p.baseAlpha * shimmer;
+        const [r, g, b] = p.rgb;
+        const glowRadius = p.radius * 4.5;
 
+        const grad = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, glowRadius);
+        grad.addColorStop(0, `rgba(${r}, ${g}, ${b}, ${(alpha * 0.65).toFixed(4)})`);
+        grad.addColorStop(0.45, `rgba(${r}, ${g}, ${b}, ${(alpha * 0.2).toFixed(4)})`);
+        grad.addColorStop(1, `rgba(${r}, ${g}, ${b}, 0)`);
+
+        ctx.fillStyle = grad;
         ctx.beginPath();
-        ctx.arc(s.x, s.y, s.radius, 0, Math.PI * 2);
-        ctx.fillStyle = s.color;
-        ctx.globalAlpha = currentAlpha;
+        ctx.arc(p.x, p.y, glowRadius, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${Math.min(0.42, alpha * 1.15).toFixed(4)})`;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.radius * 0.72, 0, Math.PI * 2);
         ctx.fill();
       }
-
-      // Render shooting stars
-      maybeSpawnShootingStar(Date.now());
-
-      for (let j = shootingStars.length - 1; j >= 0; j--) {
-        const ss = shootingStars[j];
-
-        const tailX = ss.x - Math.cos(ss.angle) * ss.length;
-        const tailY = ss.y - Math.sin(ss.angle) * ss.length;
-
-        ctx.beginPath();
-        ctx.moveTo(ss.x, ss.y);
-        ctx.lineTo(tailX, tailY);
-        ctx.strokeStyle = ss.color;
-        ctx.lineWidth = 1.5;
-        ctx.globalAlpha = ss.alpha;
-        ctx.stroke();
-
-        ss.x += Math.cos(ss.angle) * ss.speed;
-        ss.y += Math.sin(ss.angle) * ss.speed;
-        ss.alpha -= ss.decay;
-
-        if (ss.alpha <= 0 || ss.x > width + 50 || ss.y > height + 50) {
-          shootingStars.splice(j, 1);
-        }
-      }
-
-      ctx.globalAlpha = 1;
-      animationFrameId = requestAnimationFrame(render);
     };
 
-    animationFrameId = requestAnimationFrame(render);
+    const stopLoop = () => {
+      if (animationFrameId !== null) {
+        cancelAnimationFrame(animationFrameId);
+        animationFrameId = null;
+      }
+    };
+
+    const tick = (now: number) => {
+      const elapsed = Math.min(48, Math.max(4, now - lastTime));
+      lastTime = now;
+      drawFrame(elapsed / 16.667, true);
+      animationFrameId = requestAnimationFrame(tick);
+    };
+
+    const startLoop = () => {
+      stopLoop();
+      if (document.hidden) return;
+      if (reduceMotion) {
+        drawFrame(1, false);
+        return;
+      }
+      lastTime = performance.now();
+      animationFrameId = requestAnimationFrame(tick);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.hidden) stopLoop();
+      else startLoop();
+    };
+
+    const handleMotionChange = (e: MediaQueryListEvent) => {
+      reduceMotion = e.matches;
+      startLoop();
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    motionQuery.addEventListener('change', handleMotionChange);
+
+    startLoop();
 
     return () => {
-      cancelAnimationFrame(animationFrameId);
+      stopLoop();
       window.removeEventListener('resize', handleResize);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+      motionQuery.removeEventListener('change', handleMotionChange);
     };
-  }, [speedMultiplier, densityMultiplier, shootingStarsEnabled, paused]);
+  }, [speedMultiplier, densityMultiplier, paused, customStarColors]);
 
   if (paused) return null;
 
   return (
-    <div className="fixed inset-0 pointer-events-none z-0 overflow-hidden">
-      <canvas
-        ref={canvasRef}
-        className="w-full h-full block"
-        style={{ imageRendering: 'pixelated' }}
+    <div className="fixed inset-0 pointer-events-none z-0 overflow-hidden" aria-hidden="true">
+      {/* Subtle static ambient radial atmosphere (GPU cheap, zero distracting sweep) */}
+      <div
+        className="absolute inset-0"
+        style={{
+          background: `radial-gradient(62% 48% at 18% 14%, ${primaryColor}12 0%, transparent 70%), radial-gradient(54% 46% at 84% 82%, ${secondaryColor}10 0%, transparent 72%)`
+        }}
       />
+      <canvas ref={canvasRef} className="w-full h-full block" />
     </div>
   );
 };

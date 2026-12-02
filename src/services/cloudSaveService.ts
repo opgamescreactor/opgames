@@ -12,9 +12,22 @@ import {
   collection,
   getDocs,
   deleteDoc,
-  onSnapshot
+  onSnapshot,
+  query,
+  limit
 } from 'firebase/firestore';
-import { auth, db, googleProvider, ensureAuthPersistence, clearFirebaseAuthBackup, handleFirestoreError, OperationType } from './firebase';
+import {
+  auth,
+  db,
+  googleProvider,
+  ensureAuthPersistence,
+  clearFirebaseAuthBackup,
+  handleFirestoreError,
+  OperationType,
+  isFirestoreQuotaCooldownActive,
+  isFirestoreQuotaError,
+  markFirestoreQuotaCooldown
+} from './firebase';
 
 export interface UserProfile {
   userId: string;
@@ -551,6 +564,8 @@ export function subscribeToAuth(callback: (user: AppUser | null) => void) {
 
 // ---------------- USER PROFILE METHODS ----------------
 
+const profileFetchCache = new Map<string, { profile: UserProfile; fetchedAt: number }>();
+
 export async function syncInitialProfile(user: AppUser, fallbackName?: string): Promise<UserProfile> {
   const localProfKey = `owen_profile_${user.uid}`;
   let localProf: UserProfile | null = null;
@@ -604,19 +619,29 @@ export async function syncInitialProfile(user: AppUser, fallbackName?: string): 
     localStorage.setItem(localProfKey, JSON.stringify(newProfile));
   } catch (e) {}
 
-  if (auth.currentUser && auth.currentUser.uid === user.uid) {
+  const cached = profileFetchCache.get(user.uid);
+  if (cached && Date.now() - cached.fetchedAt < 30_000) {
+    return cached.profile;
+  }
+
+  if (auth.currentUser && auth.currentUser.uid === user.uid && !isFirestoreQuotaCooldownActive()) {
     try {
       const ref = doc(db, 'users', user.uid);
       const snap = await getDoc(ref);
       if (snap.exists()) {
         const remote = snap.data() as UserProfile;
+        profileFetchCache.set(user.uid, { profile: remote, fetchedAt: Date.now() });
         try {
           localStorage.setItem(localProfKey, JSON.stringify(remote));
         } catch {}
         return remote;
       }
       await setDoc(ref, newProfile);
+      profileFetchCache.set(user.uid, { profile: newProfile, fetchedAt: Date.now() });
     } catch (e) {
+      if (isFirestoreQuotaError(e)) {
+        markFirestoreQuotaCooldown();
+      }
       console.warn("Firestore profile sync warning:", e);
     }
   }
@@ -632,18 +657,27 @@ export async function getUserProfile(userId: string): Promise<UserProfile | null
     if (raw) localProf = JSON.parse(raw);
   } catch (e) {}
 
-  if (auth.currentUser && auth.currentUser.uid === userId) {
+  const cached = profileFetchCache.get(userId);
+  if (cached && Date.now() - cached.fetchedAt < 30_000) {
+    return cached.profile;
+  }
+
+  if (auth.currentUser && auth.currentUser.uid === userId && !isFirestoreQuotaCooldownActive()) {
     try {
       const ref = doc(db, 'users', userId);
       const snap = await getDoc(ref);
       if (snap.exists()) {
         const remoteProf = snap.data() as UserProfile;
+        profileFetchCache.set(userId, { profile: remoteProf, fetchedAt: Date.now() });
         try {
           localStorage.setItem(localProfKey, JSON.stringify(remoteProf));
         } catch (e) {}
         return remoteProf;
       }
     } catch (e) {
+      if (isFirestoreQuotaError(e)) {
+        markFirestoreQuotaCooldown();
+      }
       console.warn("Firestore getUserProfile warning:", e);
     }
   }
@@ -705,19 +739,22 @@ export async function updateUserProfile(userId: string, updates: Partial<UserPro
 
 export async function getUserGameSaves(userId: string): Promise<GameSave[]> {
   const idbLocal = await loadVaultBackupsFromIDB(userId);
-  if (!auth.currentUser || auth.currentUser.uid !== userId) {
+  if (!auth.currentUser || auth.currentUser.uid !== userId || isFirestoreQuotaCooldownActive()) {
     return idbLocal;
   }
 
   const path = `users/${userId}/saves`;
   try {
-    const coll = collection(db, 'users', userId, 'saves');
+    const coll = query(collection(db, 'users', userId, 'saves'), limit(40));
     const snap = await getDocs(coll);
     const remoteSaves = snap.docs.map(d => d.data() as GameSave);
     const merged = mergeSaves(idbLocal, remoteSaves);
     await saveVaultBackupsToIDB(userId, merged);
     return merged;
   } catch (error) {
+    if (isFirestoreQuotaError(error)) {
+      markFirestoreQuotaCooldown();
+    }
     const msg = error instanceof Error ? error.message : String(error);
     if (msg.toLowerCase().includes('permission') || msg.toLowerCase().includes('insufficient')) {
       handleFirestoreError(error, OperationType.LIST, path);
@@ -741,14 +778,14 @@ export function subscribeToUserGameSaves(userId: string, callback: (saves: GameS
     callback(mergeSaves(latestCached, idbSaves));
   });
 
-  if (!auth.currentUser || auth.currentUser.uid !== userId) {
+  if (!auth.currentUser || auth.currentUser.uid !== userId || isFirestoreQuotaCooldownActive()) {
     return () => {
       active = false;
     };
   }
 
   const path = `users/${userId}/saves`;
-  const coll = collection(db, 'users', userId, 'saves');
+  const coll = query(collection(db, 'users', userId, 'saves'), limit(40));
 
   const unsubSnapshot = onSnapshot(
     coll,
@@ -762,6 +799,9 @@ export function subscribeToUserGameSaves(userId: string, callback: (saves: GameS
     },
     (error) => {
       if (!active) return;
+      if (isFirestoreQuotaError(error)) {
+        markFirestoreQuotaCooldown();
+      }
       console.warn("subscribeToUserGameSaves snapshot warning, using local mirror:", path, error);
       callback(getLocalBackups(userId));
     }

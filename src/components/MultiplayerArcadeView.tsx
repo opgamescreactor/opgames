@@ -39,14 +39,11 @@ import { ThemeConfig } from '../services/themeStore';
 import { useAuth } from '../context/AuthContext';
 import { useNotifications } from '../context/NotificationContext';
 import { useCall } from '../context/CallContext';
-import {
-  auth,
-  formatFriendlyFirestoreError,
-  isFirestorePermissionError
-} from '../services/firebase';
+import { auth, formatFriendlyFirestoreError, isFirestorePermissionError } from '../services/firebase';
 import { AVATAR_PRESETS } from '../services/cloudSaveService';
 import { isProfileOnlineNow } from '../services/chatService';
-import { sendGameInvite } from '../services/inviteService';
+import { isValidInviteTargetUid } from '../services/inviteService';
+import { sendGameInviteWithRoom } from '../services/inviteCoordinator';
 import {
   SettledEloResult,
   buildMatchId,
@@ -174,6 +171,7 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
     pushTurnToast,
     contacts,
     directoryProfiles,
+    refreshDirectoryProfiles,
     allInvites,
     incomingInvites,
     lastAcceptedInvite,
@@ -863,6 +861,12 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
   const myFirebaseUid =
     user?.uid && auth.currentUser?.uid === user.uid ? user.uid : auth.currentUser?.uid || '';
 
+  useEffect(() => {
+    if (mode === 'online') {
+      void refreshDirectoryProfiles(false);
+    }
+  }, [mode, refreshDirectoryProfiles]);
+
   const invitableArcadePlayers = useMemo(() => {
     const byUid = new Map<
       string,
@@ -871,7 +875,7 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
     const dirMap = new Map(directoryProfiles.map(p => [p.userId, p]));
 
     for (const c of contacts) {
-      if (!c.contactUid || c.contactUid === myFirebaseUid) continue;
+      if (!c.contactUid || c.contactUid === myFirebaseUid || !isValidInviteTargetUid(c.contactUid)) continue;
       const live = dirMap.get(c.contactUid);
       byUid.set(c.contactUid, {
         uid: c.contactUid,
@@ -883,7 +887,7 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
     }
 
     for (const p of directoryProfiles) {
-      if (!p.userId || p.userId === myFirebaseUid || byUid.has(p.userId)) continue;
+      if (!p.userId || p.userId === myFirebaseUid || !isValidInviteTargetUid(p.userId) || byUid.has(p.userId)) continue;
       byUid.set(p.userId, {
         uid: p.userId,
         name: p.displayName,
@@ -982,90 +986,61 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
     ]
   );
 
-  const handleInviteFriendToArcade = async (target: { uid: string; name: string }) => {
+  const handleInviteFriendToArcade = async (target: { uid: string; name: string; avatarId?: string }) => {
     setOnlineError(null);
     setOnlineAuthNeeded(false);
     suppressSyncErrorClearRef.current = false;
     setInvitingFriendUid(target.uid);
-    let newlyCreatedRoom: { code: string; uid: string } | null = null;
-    let stage: 'room' | 'invite' = 'room';
+    const hadRoom = Boolean(roomCode && activeTransportRef.current === 'firestore');
+    const targetGame = (hadRoom && gameState.gameType ? gameState.gameType : selectedGame) as ArcadeGameType;
     try {
-      let roomToShare =
-        roomCode && activeTransportRef.current === 'firestore' ? roomCode : '';
-      let targetGame = gameState.gameType || selectedGame;
-      let senderUid = myFirebaseUid;
-
-      if (!roomToShare) {
+      if (!hadRoom) {
         closeWs();
         closeFirestore();
         setConnStatus('connecting');
-        const created = await createFirestoreArcadeRoom({
-          gameType: selectedGame,
-          playerId,
-          playerName: playerName.trim() || profile?.displayName || user?.displayName || 'Player',
-          preferredSeat: seatPref
-        });
-        roomToShare = created.code;
-        senderUid = created.uid;
-        targetGame = selectedGame;
-        newlyCreatedRoom = created;
       }
 
-      if (!senderUid || auth.currentUser?.uid !== senderUid) {
-        senderUid = await ensureArcadeFirebaseUid();
-      }
-
-      stage = 'invite';
-      await sendGameInvite({
-        fromUid: senderUid,
-        fromName: playerName.trim() || profile?.displayName || user?.displayName || 'Player',
-        fromAvatarId: profile?.avatarId || 'melon_classic',
-        toUid: target.uid,
-        toName: target.name,
+      const result = await sendGameInviteWithRoom({
         gameKind: 'arcade',
         gameType: targetGame,
         gameTitle: getArcadeGameMeta(targetGame).name,
-        roomCode: roomToShare
+        sender: {
+          playerId,
+          displayName: playerName.trim() || profile?.displayName || user?.displayName || 'Player',
+          avatarId: profile?.avatarId || 'melon_classic'
+        },
+        target: {
+          uid: target.uid,
+          displayName: target.name,
+          avatarId: target.avatarId
+        },
+        existingRoomCode: hadRoom ? roomCode : null,
+        preferredArcadeSeat: seatPref
       });
 
-      if (newlyCreatedRoom) {
-        startFirestoreSub(newlyCreatedRoom.code, newlyCreatedRoom.uid);
-      }
-
-      pendingAuthActionRef.current = null;
-      forcePopupOnRetryRef.current = false;
-      setInvitedFriendUids(prev => {
-        const next = new Set(prev);
-        next.add(target.uid);
-        return next;
-      });
-    } catch (err) {
-      if (newlyCreatedRoom) {
-        suppressSyncErrorClearRef.current = true;
-        startFirestoreSub(newlyCreatedRoom.code, newlyCreatedRoom.uid);
-      } else {
+      if (result.createdNewRoom && result.roomCode) {
+        if (!result.ok) {
+          suppressSyncErrorClearRef.current = true;
+        }
+        startFirestoreSub(result.roomCode, result.senderUid);
+      } else if (!result.ok && !hadRoom) {
         setConnStatus('disconnected');
       }
-      if (err instanceof ArcadeAuthRequiredError) {
-        pendingAuthActionRef.current = { kind: 'invite', target };
-        setOnlineAuthNeeded(true);
-        setOnlineError(err.message);
+
+      if (result.ok) {
+        pendingAuthActionRef.current = null;
+        forcePopupOnRetryRef.current = false;
+        setInvitedFriendUids(prev => {
+          const next = new Set(prev);
+          next.add(target.uid);
+          return next;
+        });
       } else {
-        if (isFirestorePermissionError(err)) {
+        if (result.authRequired) {
           pendingAuthActionRef.current = { kind: 'invite', target };
           setOnlineAuthNeeded(true);
         }
-        const friendly = formatFriendlyFirestoreError(
-          err,
-          stage === 'room' ? 'Failed to create room.' : 'Could not send invite.'
-        );
-        if (newlyCreatedRoom && stage === 'invite') {
-          setOnlineError(
-            `Room ${newlyCreatedRoom.code} is ready, but could not notify ${target.name}. ${friendly}`
-          );
-        } else {
-          setOnlineError(friendly);
-        }
+        setOnlineError(result.message);
       }
     } finally {
       setInvitingFriendUid(null);

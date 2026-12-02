@@ -82,28 +82,22 @@ export const HomeParticleCanvas: React.FC<HomeParticleCanvasProps> = ({ accent }
     let rafId: number | null = null;
     let lastTime = performance.now();
 
-    const pointer = {
-      x: -9999,
-      y: -9999,
-      active: false
-    };
-
     const createParticles = (w: number, h: number): Particle[] => {
       const area = Math.max(1, w * h);
-      const count = Math.min(42, Math.max(20, Math.round(area / 38000)));
+      const count = Math.min(26, Math.max(14, Math.round(area / 58000)));
       const list: Particle[] = [];
       for (let i = 0; i < count; i++) {
         const angle = Math.random() * Math.PI * 2;
-        const speed = 0.08 + Math.random() * 0.22;
+        const speed = 0.04 + Math.random() * 0.09;
         list.push({
           x: Math.random() * w,
           y: Math.random() * h,
           vx: Math.cos(angle) * speed,
-          vy: Math.sin(angle) * speed - 0.04,
-          radius: 1.0 + Math.random() * 1.6,
-          baseAlpha: 0.12 + Math.random() * 0.18,
+          vy: Math.sin(angle) * speed - 0.025,
+          radius: 1.5 + Math.random() * 2.1,
+          baseAlpha: 0.1 + Math.random() * 0.14,
           phase: Math.random() * Math.PI * 2,
-          phaseSpeed: 0.008 + Math.random() * 0.014,
+          phaseSpeed: 0.004 + Math.random() * 0.008,
           tintMix: Math.random() * 0.45
         });
       }
@@ -115,7 +109,7 @@ export const HomeParticleCanvas: React.FC<HomeParticleCanvasProps> = ({ accent }
       const rect = parent ? parent.getBoundingClientRect() : canvas.getBoundingClientRect();
       const nextW = Math.max(1, Math.floor(rect.width));
       const nextH = Math.max(1, Math.floor(rect.height));
-      const nextDpr = Math.min(window.devicePixelRatio || 1, 2);
+      const nextDpr = Math.min(window.devicePixelRatio || 1, 1.5);
 
       if (nextW === width && nextH === height && nextDpr === dpr) return;
 
@@ -146,76 +140,55 @@ export const HomeParticleCanvas: React.FC<HomeParticleCanvasProps> = ({ accent }
     const drawFrame = (dtScale: number, animate: boolean) => {
       ctx.clearRect(0, 0, width, height);
       const { r, g, b } = accentRgbRef.current;
-      const linkDist = 118;
-      const linkDistSq = linkDist * linkDist;
 
+      // Subtle home ambient aura near upper center
+      const auraRadius = Math.max(width, height) * 0.55;
+      const aura = ctx.createRadialGradient(
+        width * 0.5,
+        height * 0.25,
+        0,
+        width * 0.5,
+        height * 0.25,
+        auraRadius
+      );
+      aura.addColorStop(0, `rgba(${r}, ${g}, ${b}, 0.055)`);
+      aura.addColorStop(1, `rgba(${r}, ${g}, ${b}, 0)`);
+      ctx.fillStyle = aura;
+      ctx.fillRect(0, 0, width, height);
+
+      // Soft slow bokeh motes without proximity spiderweb lines or mouse jitter
       for (let i = 0; i < particles.length; i++) {
         const p = particles[i];
         if (animate) {
           p.phase += p.phaseSpeed * dtScale;
-          p.x += (p.vx + Math.sin(p.phase) * 0.06) * dtScale;
-          p.y += (p.vy + Math.cos(p.phase * 0.85) * 0.05) * dtScale;
+          p.x += (p.vx + Math.sin(p.phase * 0.75) * 0.03) * dtScale;
+          p.y += (p.vy + Math.cos(p.phase * 0.65) * 0.025) * dtScale;
 
-          if (pointer.active) {
-            const dx = p.x - pointer.x;
-            const dy = p.y - pointer.y;
-            const dSq = dx * dx + dy * dy;
-            if (dSq > 1 && dSq < 18000) {
-              const dist = Math.sqrt(dSq);
-              const force = ((134 - dist) / 134) * 0.035 * dtScale;
-              p.x += (dx / dist) * force;
-              p.y += (dy / dist) * force;
-            }
-          }
-
-          if (p.x < -16) p.x = width + 16;
-          else if (p.x > width + 16) p.x = -16;
-          if (p.y < -16) p.y = height + 16;
-          else if (p.y > height + 16) p.y = -16;
+          if (p.x < -18) p.x = width + 18;
+          else if (p.x > width + 18) p.x = -18;
+          if (p.y < -18) p.y = height + 18;
+          else if (p.y > height + 18) p.y = -18;
         }
-      }
 
-      // Faint proximity connections
-      ctx.lineWidth = 0.85;
-      for (let i = 0; i < particles.length; i++) {
-        const a = particles[i];
-        for (let j = i + 1; j < particles.length; j++) {
-          const bPart = particles[j];
-          const dx = a.x - bPart.x;
-          const dy = a.y - bPart.y;
-          const dSq = dx * dx + dy * dy;
-          if (dSq < linkDistSq) {
-            const alpha = (1 - Math.sqrt(dSq) / linkDist) * 0.065;
-            ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(4)})`;
-            ctx.beginPath();
-            ctx.moveTo(a.x, a.y);
-            ctx.lineTo(bPart.x, bPart.y);
-            ctx.stroke();
-          }
-        }
-      }
-
-      // Soft ambient motes
-      for (let i = 0; i < particles.length; i++) {
-        const p = particles[i];
-        const shimmer = 0.72 + 0.28 * Math.sin(p.phase * 1.4);
+        const shimmer = 0.7 + 0.3 * Math.sin(p.phase);
         const alpha = p.baseAlpha * shimmer;
         const pr = Math.round(r + (226 - r) * p.tintMix);
         const pg = Math.round(g + (232 - g) * p.tintMix);
         const pb = Math.round(b + (240 - b) * p.tintMix);
 
-        const glowRadius = p.radius * 4.2;
+        const glowRadius = p.radius * 4.8;
         const grad = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, glowRadius);
-        grad.addColorStop(0, `rgba(${pr}, ${pg}, ${pb}, ${(alpha * 0.65).toFixed(4)})`);
+        grad.addColorStop(0, `rgba(${pr}, ${pg}, ${pb}, ${(alpha * 0.62).toFixed(4)})`);
+        grad.addColorStop(0.45, `rgba(${pr}, ${pg}, ${pb}, ${(alpha * 0.18).toFixed(4)})`);
         grad.addColorStop(1, `rgba(${pr}, ${pg}, ${pb}, 0)`);
         ctx.fillStyle = grad;
         ctx.beginPath();
         ctx.arc(p.x, p.y, glowRadius, 0, Math.PI * 2);
         ctx.fill();
 
-        ctx.fillStyle = `rgba(${pr}, ${pg}, ${pb}, ${alpha.toFixed(4)})`;
+        ctx.fillStyle = `rgba(${pr}, ${pg}, ${pb}, ${Math.min(0.38, alpha).toFixed(4)})`;
         ctx.beginPath();
-        ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
+        ctx.arc(p.x, p.y, p.radius * 0.72, 0, Math.PI * 2);
         ctx.fill();
       }
     };
@@ -255,18 +228,6 @@ export const HomeParticleCanvas: React.FC<HomeParticleCanvasProps> = ({ accent }
       startLoop();
     };
 
-    const handlePointerMove = (e: MouseEvent) => {
-      const rect = canvas.getBoundingClientRect();
-      pointer.x = e.clientX - rect.left;
-      pointer.y = e.clientY - rect.top;
-      pointer.active =
-        pointer.x >= 0 && pointer.x <= rect.width && pointer.y >= 0 && pointer.y <= rect.height;
-    };
-
-    const handlePointerLeave = () => {
-      pointer.active = false;
-    };
-
     resize();
     startLoop();
 
@@ -288,8 +249,6 @@ export const HomeParticleCanvas: React.FC<HomeParticleCanvasProps> = ({ accent }
     };
 
     window.addEventListener('resize', handleWindowResize, { passive: true });
-    window.addEventListener('mousemove', handlePointerMove, { passive: true });
-    document.addEventListener('mouseleave', handlePointerLeave);
     document.addEventListener('visibilitychange', handleVisibility);
     motionQuery.addEventListener('change', handleMotionChange);
 
@@ -297,8 +256,6 @@ export const HomeParticleCanvas: React.FC<HomeParticleCanvasProps> = ({ accent }
       stopLoop();
       observer?.disconnect();
       window.removeEventListener('resize', handleWindowResize);
-      window.removeEventListener('mousemove', handlePointerMove);
-      document.removeEventListener('mouseleave', handlePointerLeave);
       document.removeEventListener('visibilitychange', handleVisibility);
       motionQuery.removeEventListener('change', handleMotionChange);
     };

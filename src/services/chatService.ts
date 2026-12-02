@@ -3,6 +3,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
   limit,
   onSnapshot,
   query,
@@ -13,19 +14,42 @@ import {
   where,
   writeBatch
 } from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import {
+  auth,
+  db,
+  formatFriendlyFirestoreError,
+  handleFirestoreError,
+  isFirestoreQuotaCooldownActive,
+  isFirestoreQuotaError,
+  markFirestoreQuotaCooldown,
+  OperationType
+} from './firebase';
 
 const CHAT_PROFILES_COLLECTION = 'chatProfiles';
 const CHAT_THREADS_COLLECTION = 'chatThreads';
+const GROUP_CHATS_COLLECTION = 'groupChats';
 const FRIEND_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const DISCOVERABLE_PREF_KEY = 'owen_chat_discoverable';
-const ONLINE_FRESHNESS_MS = 4 * 60 * 1000;
+const ONLINE_FRESHNESS_MS = 14 * 60 * 1000;
+const PRESENCE_SYNC_COOLDOWN_MS = 4 * 60 * 1000;
+const DIRECTORY_CACHE_TTL_MS = 2 * 60 * 1000;
 
-// Tracks threadIds confirmed to exist in Firestore so sendDirectMessage skips blocking pre-read RPCs
+// Tracks threadIds/groupIds confirmed to exist in Firestore so sends skip blocking pre-read RPCs
 const knownExistingThreads = new Set<string>();
+const knownExistingGroups = new Set<string>();
+const knownChatProfileExists = new Set<string>();
+let lastPresenceSyncMs = 0;
+let lastPresenceSignature = '';
+
+let cachedDirectoryProfiles: ChatProfile[] = [];
+let cachedDirectoryFetchedAt = 0;
 
 export function createChatMessageId(): string {
   return `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+export function createGroupChatId(): string {
+  return `grp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
 export interface ChatProfile {
@@ -74,6 +98,42 @@ export interface ChatMessage {
   createdAt: unknown;
 }
 
+export interface GroupMemberSummary {
+  uid: string;
+  displayName: string;
+  avatarId: string;
+  friendCode: string | null;
+}
+
+export interface GroupChat {
+  id: string;
+  name: string;
+  avatarEmoji: string;
+  creatorUid: string;
+  memberUids: string[];
+  members: GroupMemberSummary[];
+  lastMessageText: string;
+  lastMessageSenderUid: string | null;
+  lastMessageSenderName: string | null;
+  createdAt: unknown;
+  updatedAt: unknown;
+}
+
+export interface GroupMessage {
+  id: string;
+  groupId: string;
+  senderUid: string;
+  senderName: string;
+  senderAvatarId: string;
+  memberUids: string[];
+  text: string;
+  inviteGameKind: 'chess' | 'arcade' | null;
+  inviteGameType: string | null;
+  inviteGameTitle: string | null;
+  inviteRoomCode: string | null;
+  createdAt: unknown;
+}
+
 function isPermissionDeniedError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const e = err as { code?: string; message?: string };
@@ -92,7 +152,7 @@ export function deriveFriendCode(uid: string): string {
     const ch = clean.charCodeAt(i);
     h1 ^= ch;
     h1 = Math.imul(h1, 0x01000193) >>> 0;
-    h2 = (Math.imul(h2 ^ ch, 0x85ebca6b) >>> 0);
+    h2 = Math.imul(h2 ^ ch, 0x85ebca6b) >>> 0;
   }
   let code = '';
   let combined = (BigInt(h1) << 32n) | BigInt(h2);
@@ -195,14 +255,24 @@ function sanitizeAvatarId(avatarId: string | null | undefined): string {
   return clean || 'melon_classic';
 }
 
+function sanitizeFriendCodeOrNull(raw: unknown, uid: string): string | null {
+  const clean = typeof raw === 'string' ? raw.trim().slice(0, 16) : '';
+  if (clean.length >= 4) return clean;
+  return deriveFriendCode(uid);
+}
+
 export async function syncMyChatProfile(params: {
   uid: string;
   displayName?: string | null;
   avatarId?: string | null;
   isOnline: boolean;
   discoverable?: boolean;
+  force?: boolean;
 }): Promise<ChatProfile | null> {
   if (!auth.currentUser || auth.currentUser.uid !== params.uid) {
+    return null;
+  }
+  if (isFirestoreQuotaCooldownActive()) {
     return null;
   }
 
@@ -215,11 +285,24 @@ export async function syncMyChatProfile(params: {
       ? params.discoverable
       : getDiscoverablePreference();
 
+  const cleanName = sanitizeDisplayName(params.displayName, uid);
+  const cleanAvatar = sanitizeAvatarId(params.avatarId);
+  const sig = `${uid}|${cleanName}|${cleanAvatar}|${discoverable}|${params.isOnline}`;
+  const now = Date.now();
+
+  if (
+    !params.force &&
+    sig === lastPresenceSignature &&
+    now - lastPresenceSyncMs < PRESENCE_SYNC_COOLDOWN_MS
+  ) {
+    return null;
+  }
+
   const payload = {
     userId: uid,
-    displayName: sanitizeDisplayName(params.displayName, uid),
+    displayName: cleanName,
     friendCode,
-    avatarId: sanitizeAvatarId(params.avatarId),
+    avatarId: cleanAvatar,
     discoverable,
     isOnline: params.isOnline,
     lastSeenAt: serverTimestamp(),
@@ -227,20 +310,47 @@ export async function syncMyChatProfile(params: {
   };
 
   try {
-    const existingSnap = await getDoc(ref);
-    if (existingSnap.exists()) {
-      await updateDoc(ref, {
-        displayName: payload.displayName,
-        friendCode: payload.friendCode,
-        avatarId: payload.avatarId,
-        discoverable: payload.discoverable,
-        isOnline: payload.isOnline,
-        lastSeenAt: serverTimestamp(),
-        updatedAt: serverTimestamp()
-      });
+    if (knownChatProfileExists.has(uid)) {
+      try {
+        await updateDoc(ref, {
+          displayName: payload.displayName,
+          friendCode: payload.friendCode,
+          avatarId: payload.avatarId,
+          discoverable: payload.discoverable,
+          isOnline: payload.isOnline,
+          lastSeenAt: serverTimestamp(),
+          updatedAt: serverTimestamp()
+        });
+      } catch (updErr) {
+        const code = (updErr as { code?: string } | null)?.code;
+        if (code === 'not-found') {
+          knownChatProfileExists.delete(uid);
+          await setDoc(ref, payload);
+          knownChatProfileExists.add(uid);
+        } else {
+          throw updErr;
+        }
+      }
     } else {
-      await setDoc(ref, payload);
+      const existingSnap = await getDoc(ref);
+      if (existingSnap.exists()) {
+        await updateDoc(ref, {
+          displayName: payload.displayName,
+          friendCode: payload.friendCode,
+          avatarId: payload.avatarId,
+          discoverable: payload.discoverable,
+          isOnline: payload.isOnline,
+          lastSeenAt: serverTimestamp(),
+          updatedAt: serverTimestamp()
+        });
+      } else {
+        await setDoc(ref, payload);
+      }
+      knownChatProfileExists.add(uid);
     }
+
+    lastPresenceSignature = sig;
+    lastPresenceSyncMs = Date.now();
 
     return {
       ...payload,
@@ -248,6 +358,10 @@ export async function syncMyChatProfile(params: {
       updatedAt: Date.now()
     };
   } catch (err) {
+    if (isFirestoreQuotaError(err)) {
+      markFirestoreQuotaCooldown();
+      return null;
+    }
     if (isPermissionDeniedError(err)) {
       handleFirestoreError(err, OperationType.WRITE, path);
     }
@@ -257,11 +371,9 @@ export async function syncMyChatProfile(params: {
 }
 
 export async function setMyChatOffline(uid: string): Promise<void> {
-  if (!auth.currentUser || auth.currentUser.uid !== uid) return;
+  if (!auth.currentUser || auth.currentUser.uid !== uid || isFirestoreQuotaCooldownActive()) return;
   const ref = doc(db, CHAT_PROFILES_COLLECTION, uid);
   try {
-    const snap = await getDoc(ref);
-    if (!snap.exists()) return;
     await updateDoc(ref, {
       isOnline: false,
       lastSeenAt: serverTimestamp(),
@@ -269,6 +381,55 @@ export async function setMyChatOffline(uid: string): Promise<void> {
     });
   } catch {
     // Non-fatal offline cleanup during sign-out
+  }
+}
+
+/**
+ * Fetches discoverable profiles once via cached getDocs rather than holding an
+ * open collection-wide onSnapshot fanout across all idle sessions.
+ */
+export async function fetchDiscoverableProfilesCached(force = false): Promise<ChatProfile[]> {
+  if (!auth.currentUser) {
+    return [];
+  }
+  if (
+    !force &&
+    cachedDirectoryProfiles.length > 0 &&
+    Date.now() - cachedDirectoryFetchedAt < DIRECTORY_CACHE_TTL_MS
+  ) {
+    return cachedDirectoryProfiles;
+  }
+  if (isFirestoreQuotaCooldownActive()) {
+    return cachedDirectoryProfiles;
+  }
+
+  const q = query(
+    collection(db, CHAT_PROFILES_COLLECTION),
+    where('discoverable', '==', true),
+    limit(40)
+  );
+
+  try {
+    const snapshot = await getDocs(q);
+    const list = snapshot.docs.map((d) => d.data() as ChatProfile);
+    list.sort((a, b) => {
+      const aOnline = isProfileOnlineNow(a) ? 1 : 0;
+      const bOnline = isProfileOnlineNow(b) ? 1 : 0;
+      if (aOnline !== bOnline) return bOnline - aOnline;
+      return timestampToMs(b.lastSeenAt) - timestampToMs(a.lastSeenAt);
+    });
+    cachedDirectoryProfiles = list;
+    cachedDirectoryFetchedAt = Date.now();
+    return list;
+  } catch (err) {
+    if (isFirestoreQuotaError(err)) {
+      markFirestoreQuotaCooldown();
+      return cachedDirectoryProfiles;
+    }
+    if (isPermissionDeniedError(err)) {
+      handleFirestoreError(err, OperationType.LIST, CHAT_PROFILES_COLLECTION);
+    }
+    throw err;
   }
 }
 
@@ -281,36 +442,18 @@ export function subscribeDiscoverableProfiles(
     return () => {};
   }
 
-  const q = query(
-    collection(db, CHAT_PROFILES_COLLECTION),
-    where('discoverable', '==', true),
-    limit(80)
-  );
+  let active = true;
+  void fetchDiscoverableProfilesCached(false)
+    .then((list) => {
+      if (active) onUpdate(list);
+    })
+    .catch((err) => {
+      if (active) onError?.(err instanceof Error ? err : new Error(String(err)));
+    });
 
-  return onSnapshot(
-    q,
-    (snapshot) => {
-      const list = snapshot.docs.map((d) => d.data() as ChatProfile);
-      list.sort((a, b) => {
-        const aOnline = isProfileOnlineNow(a) ? 1 : 0;
-        const bOnline = isProfileOnlineNow(b) ? 1 : 0;
-        if (aOnline !== bOnline) return bOnline - aOnline;
-        return timestampToMs(b.lastSeenAt) - timestampToMs(a.lastSeenAt);
-      });
-      onUpdate(list);
-    },
-    (err) => {
-      if (isPermissionDeniedError(err)) {
-        try {
-          handleFirestoreError(err, OperationType.LIST, CHAT_PROFILES_COLLECTION);
-        } catch (wrapped) {
-          onError?.(wrapped as Error);
-        }
-      } else {
-        onError?.(err instanceof Error ? err : new Error(String(err)));
-      }
-    }
-  );
+  return () => {
+    active = false;
+  };
 }
 
 export function subscribeMyContacts(
@@ -324,7 +467,7 @@ export function subscribeMyContacts(
   }
 
   const path = `users/${myUid}/contacts`;
-  const coll = collection(db, 'users', myUid, 'contacts');
+  const coll = query(collection(db, 'users', myUid, 'contacts'), limit(50));
 
   return onSnapshot(
     coll,
@@ -336,6 +479,11 @@ export function subscribeMyContacts(
       onUpdate(list);
     },
     (err) => {
+      if (isFirestoreQuotaError(err)) {
+        markFirestoreQuotaCooldown();
+        onError?.(new Error(formatFriendlyFirestoreError(err)));
+        return;
+      }
       if (isPermissionDeniedError(err)) {
         try {
           handleFirestoreError(err, OperationType.LIST, path);
@@ -412,16 +560,28 @@ export async function findChatProfileByCodeOrUid(
   const upperCode = clean.toUpperCase();
   const normalizedCode = upperCode.replace(/[^A-Z0-9]/g, '');
 
-  const fromDirectory = directory.find((p) => {
-    const pCode = (p.friendCode || '').toUpperCase();
-    const pNorm = pCode.replace(/[^A-Z0-9]/g, '');
-    return (
-      p.userId === clean ||
-      pCode === upperCode ||
-      (normalizedCode.length >= 4 && pNorm === normalizedCode)
-    );
-  });
+  const matchInList = (list: ChatProfile[]) =>
+    list.find((p) => {
+      const pCode = (p.friendCode || '').toUpperCase();
+      const pNorm = pCode.replace(/[^A-Z0-9]/g, '');
+      return (
+        p.userId === clean ||
+        pCode === upperCode ||
+        (normalizedCode.length >= 4 && pNorm === normalizedCode)
+      );
+    });
+
+  const fromDirectory = matchInList(directory);
   if (fromDirectory) return fromDirectory;
+
+  // Try refreshing directory once if lookup didn't hit local list
+  if (auth.currentUser && !isFirestoreQuotaCooldownActive()) {
+    try {
+      const freshDir = await fetchDiscoverableProfilesCached(true);
+      const fromFresh = matchInList(freshDir);
+      if (fromFresh) return fromFresh;
+    } catch {}
+  }
 
   if (/^[a-zA-Z0-9_-]{12,128}$/.test(clean) && auth.currentUser) {
     const path = `${CHAT_PROFILES_COLLECTION}/${clean}`;
@@ -453,7 +613,7 @@ export function subscribeMyChatThreads(
   const q = query(
     collection(db, CHAT_THREADS_COLLECTION),
     where('participantUids', 'array-contains', myUid),
-    limit(50)
+    limit(25)
   );
 
   return onSnapshot(
@@ -468,6 +628,11 @@ export function subscribeMyChatThreads(
       onUpdate(list);
     },
     (err) => {
+      if (isFirestoreQuotaError(err)) {
+        markFirestoreQuotaCooldown();
+        onError?.(new Error(formatFriendlyFirestoreError(err)));
+        return;
+      }
       if (isPermissionDeniedError(err)) {
         try {
           handleFirestoreError(err, OperationType.LIST, CHAT_THREADS_COLLECTION);
@@ -496,7 +661,7 @@ export function subscribeThreadMessages(
   const q = query(
     collection(db, CHAT_THREADS_COLLECTION, threadId, 'messages'),
     where('participantUids', 'array-contains', myUid),
-    limit(300)
+    limit(60)
   );
 
   return onSnapshot(
@@ -507,6 +672,11 @@ export function subscribeThreadMessages(
       onUpdate(list);
     },
     (err) => {
+      if (isFirestoreQuotaError(err)) {
+        markFirestoreQuotaCooldown();
+        onError?.(new Error(formatFriendlyFirestoreError(err)));
+        return;
+      }
       if (isPermissionDeniedError(err)) {
         try {
           handleFirestoreError(err, OperationType.LIST, path);
@@ -533,6 +703,10 @@ export async function openOrCreateDirectThread(params: {
   }
 
   const meta = getCanonicalThreadMeta(myProfile.userId, targetProfile.userId);
+  if (knownExistingThreads.has(meta.threadId)) {
+    return meta.threadId;
+  }
+
   const path = `${CHAT_THREADS_COLLECTION}/${meta.threadId}`;
   const threadRef = doc(db, CHAT_THREADS_COLLECTION, meta.threadId);
 
@@ -685,6 +859,368 @@ export async function sendDirectMessage(params: {
   } catch (err) {
     if (isPermissionDeniedError(err)) {
       handleFirestoreError(err, OperationType.WRITE, path);
+    }
+    throw err;
+  }
+}
+
+// ======================= GROUP CHATS & MESSAGING =======================
+
+function sanitizeGroupMembers(rawMembers: GroupMemberSummary[]): {
+  members: GroupMemberSummary[];
+  memberUids: string[];
+} {
+  const map = new Map<string, GroupMemberSummary>();
+  for (const m of rawMembers) {
+    const uid = String(m?.uid || '').trim();
+    if (!uid || !/^[a-zA-Z0-9_-]{1,128}$/.test(uid)) continue;
+    if (uid.startsWith('local_') || uid.startsWith('guest_')) continue;
+    if (map.size >= 12) break;
+    map.set(uid, {
+      uid,
+      displayName: sanitizeDisplayName(m.displayName, uid),
+      avatarId: sanitizeAvatarId(m.avatarId),
+      friendCode: sanitizeFriendCodeOrNull(m.friendCode, uid)
+    });
+  }
+  const members = Array.from(map.values());
+  return {
+    members,
+    memberUids: members.map((m) => m.uid)
+  };
+}
+
+export async function createGroupChat(params: {
+  creator: GroupMemberSummary;
+  name: string;
+  avatarEmoji?: string;
+  invitedMembers: GroupMemberSummary[];
+}): Promise<GroupChat> {
+  if (!auth.currentUser || auth.currentUser.uid !== params.creator.uid) {
+    throw new Error('Sign in with Firebase first to create a group chat.');
+  }
+
+  const cleanName = String(params.name || '').trim().slice(0, 48);
+  if (!cleanName) {
+    throw new Error('Enter a name for your group chat.');
+  }
+  const cleanEmoji = String(params.avatarEmoji || '🍉').trim().slice(0, 16) || '🍉';
+
+  const { members, memberUids } = sanitizeGroupMembers([
+    params.creator,
+    ...params.invitedMembers
+  ]);
+
+  if (memberUids.length < 2) {
+    throw new Error('Select at least 1 other friend or online player to start a group.');
+  }
+
+  const groupId = createGroupChatId();
+  const groupRef = doc(db, GROUP_CHATS_COLLECTION, groupId);
+  const path = `${GROUP_CHATS_COLLECTION}/${groupId}`;
+
+  const creatorName = sanitizeDisplayName(params.creator.displayName, params.creator.uid);
+  const payload = {
+    id: groupId,
+    name: cleanName,
+    avatarEmoji: cleanEmoji,
+    creatorUid: params.creator.uid,
+    memberUids,
+    members,
+    lastMessageText: `${creatorName} created the group`,
+    lastMessageSenderUid: params.creator.uid,
+    lastMessageSenderName: creatorName,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  };
+
+  try {
+    await setDoc(groupRef, payload);
+    knownExistingGroups.add(groupId);
+    return {
+      ...payload,
+      createdAt: Date.now(),
+      updatedAt: Date.now()
+    };
+  } catch (err) {
+    if (isPermissionDeniedError(err)) {
+      handleFirestoreError(err, OperationType.CREATE, path);
+    }
+    throw err;
+  }
+}
+
+export function subscribeMyGroupChats(
+  myUid: string,
+  onUpdate: (groups: GroupChat[]) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  if (!auth.currentUser || auth.currentUser.uid !== myUid) {
+    onUpdate([]);
+    return () => {};
+  }
+
+  const q = query(
+    collection(db, GROUP_CHATS_COLLECTION),
+    where('memberUids', 'array-contains', myUid),
+    limit(25)
+  );
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list = snapshot.docs.map((d) => {
+        const g = d.data() as GroupChat;
+        if (g?.id) knownExistingGroups.add(g.id);
+        return g;
+      });
+      list.sort((a, b) => timestampToMs(b.updatedAt) - timestampToMs(a.updatedAt));
+      onUpdate(list);
+    },
+    (err) => {
+      if (isFirestoreQuotaError(err)) {
+        markFirestoreQuotaCooldown();
+        onError?.(new Error(formatFriendlyFirestoreError(err)));
+        return;
+      }
+      if (isPermissionDeniedError(err)) {
+        try {
+          handleFirestoreError(err, OperationType.LIST, GROUP_CHATS_COLLECTION);
+        } catch (wrapped) {
+          onError?.(wrapped as Error);
+        }
+      } else {
+        onError?.(err instanceof Error ? err : new Error(String(err)));
+      }
+    }
+  );
+}
+
+export function subscribeGroupMessages(
+  groupId: string,
+  myUid: string,
+  onUpdate: (messages: GroupMessage[]) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  if (!auth.currentUser || auth.currentUser.uid !== myUid || !groupId) {
+    onUpdate([]);
+    return () => {};
+  }
+
+  const path = `${GROUP_CHATS_COLLECTION}/${groupId}/messages`;
+  const q = query(
+    collection(db, GROUP_CHATS_COLLECTION, groupId, 'messages'),
+    where('memberUids', 'array-contains', myUid),
+    limit(60)
+  );
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list = snapshot.docs.map((d) => d.data() as GroupMessage);
+      list.sort((a, b) => timestampToMs(a.createdAt) - timestampToMs(b.createdAt));
+      onUpdate(list);
+    },
+    (err) => {
+      if (isFirestoreQuotaError(err)) {
+        markFirestoreQuotaCooldown();
+        onError?.(new Error(formatFriendlyFirestoreError(err)));
+        return;
+      }
+      if (isPermissionDeniedError(err)) {
+        try {
+          handleFirestoreError(err, OperationType.LIST, path);
+        } catch (wrapped) {
+          onError?.(wrapped as Error);
+        }
+      } else {
+        onError?.(err instanceof Error ? err : new Error(String(err)));
+      }
+    }
+  );
+}
+
+export async function sendGroupMessage(params: {
+  groupId: string;
+  myProfile: Pick<ChatProfile, 'userId' | 'displayName' | 'avatarId'>;
+  memberUids: string[];
+  text: string;
+  inviteGameKind?: 'chess' | 'arcade' | null;
+  inviteGameType?: string | null;
+  inviteGameTitle?: string | null;
+  inviteRoomCode?: string | null;
+  clientMessageId?: string;
+}): Promise<string> {
+  const cleanText = String(params.text || '').trim().slice(0, 1000);
+  if (!cleanText) return '';
+
+  if (!auth.currentUser || auth.currentUser.uid !== params.myProfile.userId) {
+    throw new Error('Sign in to Firebase first to send group messages.');
+  }
+
+  const groupRef = doc(db, GROUP_CHATS_COLLECTION, params.groupId);
+  const messageId = params.clientMessageId || createChatMessageId();
+  const messageRef = doc(db, GROUP_CHATS_COLLECTION, params.groupId, 'messages', messageId);
+  const path = `${GROUP_CHATS_COLLECTION}/${params.groupId}/messages/${messageId}`;
+
+  const senderName = sanitizeDisplayName(params.myProfile.displayName, params.myProfile.userId);
+  const senderAvatarId = sanitizeAvatarId(params.myProfile.avatarId);
+  const previewText = cleanText.slice(0, 300);
+  const cleanRoomCode = params.inviteRoomCode
+    ? String(params.inviteRoomCode).trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8) || null
+    : null;
+
+  const commitBatchWithMemberUids = async (targetMemberUids: string[]) => {
+    const batch = writeBatch(db);
+    batch.update(groupRef, {
+      lastMessageText: previewText,
+      lastMessageSenderUid: params.myProfile.userId,
+      lastMessageSenderName: senderName,
+      updatedAt: serverTimestamp()
+    });
+    batch.set(messageRef, {
+      id: messageId,
+      groupId: params.groupId,
+      senderUid: params.myProfile.userId,
+      senderName,
+      senderAvatarId,
+      memberUids: targetMemberUids,
+      text: cleanText,
+      inviteGameKind: params.inviteGameKind || null,
+      inviteGameType: params.inviteGameType ? String(params.inviteGameType).slice(0, 32) : null,
+      inviteGameTitle: params.inviteGameTitle ? String(params.inviteGameTitle).slice(0, 64) : null,
+      inviteRoomCode: cleanRoomCode,
+      createdAt: serverTimestamp()
+    });
+    await batch.commit();
+  };
+
+  try {
+    await commitBatchWithMemberUids(params.memberUids);
+    knownExistingGroups.add(params.groupId);
+    return messageId;
+  } catch (err) {
+    if (isPermissionDeniedError(err)) {
+      // Roster may have changed right before send; re-read fresh memberUids once and retry
+      try {
+        const snap = await getDoc(groupRef);
+        if (snap.exists()) {
+          const fresh = snap.data() as GroupChat;
+          if (Array.isArray(fresh.memberUids) && fresh.memberUids.includes(params.myProfile.userId)) {
+            await commitBatchWithMemberUids(fresh.memberUids);
+            knownExistingGroups.add(params.groupId);
+            return messageId;
+          }
+        }
+      } catch (retryErr) {
+        if (isPermissionDeniedError(retryErr)) {
+          handleFirestoreError(retryErr, OperationType.WRITE, path);
+        }
+        throw retryErr;
+      }
+      handleFirestoreError(err, OperationType.WRITE, path);
+    }
+    throw err;
+  }
+}
+
+export async function addMembersToGroupChat(
+  groupId: string,
+  newMembers: GroupMemberSummary[],
+  actorName?: string
+): Promise<GroupMemberSummary[]> {
+  const myUid = auth.currentUser?.uid;
+  if (!myUid) throw new Error('Sign in first to update group members.');
+  const groupRef = doc(db, GROUP_CHATS_COLLECTION, groupId);
+  const path = `${GROUP_CHATS_COLLECTION}/${groupId}`;
+
+  try {
+    const snap = await getDoc(groupRef);
+    if (!snap.exists()) throw new Error('Group chat no longer exists.');
+    const current = snap.data() as GroupChat;
+    const { members, memberUids } = sanitizeGroupMembers([...(current.members || []), ...newMembers]);
+    if (members.length > 12) {
+      throw new Error('Group chats support up to 12 members.');
+    }
+
+    const addedCount = members.length - (current.members?.length || 0);
+    await updateDoc(groupRef, {
+      members,
+      memberUids,
+      ...(addedCount > 0 && actorName
+        ? {
+            lastMessageText: `${sanitizeDisplayName(actorName, myUid)} added ${addedCount} member${addedCount > 1 ? 's' : ''}`,
+            lastMessageSenderUid: myUid,
+            lastMessageSenderName: sanitizeDisplayName(actorName, myUid)
+          }
+        : {}),
+      updatedAt: serverTimestamp()
+    });
+    return members;
+  } catch (err) {
+    if (isPermissionDeniedError(err)) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+    throw err;
+  }
+}
+
+export async function removeMemberFromGroupChat(
+  groupId: string,
+  targetUid: string
+): Promise<void> {
+  const myUid = auth.currentUser?.uid;
+  if (!myUid) throw new Error('Sign in first to update group members.');
+  const groupRef = doc(db, GROUP_CHATS_COLLECTION, groupId);
+  const path = `${GROUP_CHATS_COLLECTION}/${groupId}`;
+
+  try {
+    const snap = await getDoc(groupRef);
+    if (!snap.exists()) return;
+    const current = snap.data() as GroupChat;
+    const nextMembers = (current.members || []).filter((m) => m.uid !== targetUid);
+    if (nextMembers.length === 0) {
+      await deleteDoc(groupRef);
+      knownExistingGroups.delete(groupId);
+      return;
+    }
+    await updateDoc(groupRef, {
+      members: nextMembers,
+      memberUids: nextMembers.map((m) => m.uid),
+      updatedAt: serverTimestamp()
+    });
+  } catch (err) {
+    if (isPermissionDeniedError(err)) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+    throw err;
+  }
+}
+
+export async function leaveGroupChat(groupId: string, myUid: string): Promise<void> {
+  if (!auth.currentUser || auth.currentUser.uid !== myUid) return;
+  await removeMemberFromGroupChat(groupId, myUid);
+}
+
+export async function renameGroupChat(
+  groupId: string,
+  name: string,
+  avatarEmoji: string
+): Promise<void> {
+  if (!auth.currentUser?.uid) throw new Error('Sign in first to edit group settings.');
+  const cleanName = String(name || '').trim().slice(0, 48);
+  if (!cleanName) throw new Error('Group name cannot be empty.');
+  const cleanEmoji = String(avatarEmoji || '🍉').trim().slice(0, 16) || '🍉';
+  const groupRef = doc(db, GROUP_CHATS_COLLECTION, groupId);
+  try {
+    await updateDoc(groupRef, {
+      name: cleanName,
+      avatarEmoji: cleanEmoji,
+      updatedAt: serverTimestamp()
+    });
+  } catch (err) {
+    if (isPermissionDeniedError(err)) {
+      handleFirestoreError(err, OperationType.UPDATE, `${GROUP_CHATS_COLLECTION}/${groupId}`);
     }
     throw err;
   }

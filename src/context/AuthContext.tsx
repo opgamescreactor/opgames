@@ -317,7 +317,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return () => unsub();
   }, [user?.uid]);
 
-  // Automatically register & keep public /chatProfiles/{uid} presence live for Firebase-signed-in users
+  // Periodically register & keep public /chatProfiles/{uid} presence live with strict throttling to conserve Firestore quota
   useEffect(() => {
     if (!user?.uid || !auth.currentUser || auth.currentUser.uid !== user.uid) {
       return;
@@ -345,7 +345,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           isOnline: true
         }).catch(() => {});
       }
-    }, 60_000);
+    }, 8 * 60_000);
 
     const onVisibilityChange = () => {
       if (document.visibilityState === 'visible') {

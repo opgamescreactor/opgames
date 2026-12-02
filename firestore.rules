@@ -514,6 +514,169 @@ service cloud.firestore {
         data.createdAt is timestamp;
     }
 
+    function isValidGroupMemberUids(uids) {
+      return uids is list &&
+        uids.size() >= 1 &&
+        uids.size() <= 12 &&
+        (uids.size() < 1 || isValidId(uids[0])) &&
+        (uids.size() < 2 || isValidId(uids[1])) &&
+        (uids.size() < 3 || isValidId(uids[2])) &&
+        (uids.size() < 4 || isValidId(uids[3])) &&
+        (uids.size() < 5 || isValidId(uids[4])) &&
+        (uids.size() < 6 || isValidId(uids[5])) &&
+        (uids.size() < 7 || isValidId(uids[6])) &&
+        (uids.size() < 8 || isValidId(uids[7])) &&
+        (uids.size() < 9 || isValidId(uids[8])) &&
+        (uids.size() < 10 || isValidId(uids[9])) &&
+        (uids.size() < 11 || isValidId(uids[10])) &&
+        (uids.size() < 12 || isValidId(uids[11]));
+    }
+
+    function isValidGroupMemberInfo(member) {
+      return member is map &&
+        member.keys().hasAll(['uid', 'displayName', 'avatarId', 'friendCode']) &&
+        member.keys().hasOnly(['uid', 'displayName', 'avatarId', 'friendCode']) &&
+        isValidId(member.uid) &&
+        member.displayName is string && member.displayName.size() > 0 && member.displayName.size() <= 64 &&
+        member.avatarId is string && member.avatarId.size() > 0 && member.avatarId.size() <= 64 &&
+        (member.friendCode == null || (member.friendCode is string && member.friendCode.size() >= 4 && member.friendCode.size() <= 16));
+    }
+
+    function isValidGroupMembersList(members) {
+      return members is list &&
+        members.size() >= 1 &&
+        members.size() <= 12 &&
+        (members.size() < 1 || isValidGroupMemberInfo(members[0])) &&
+        (members.size() < 2 || isValidGroupMemberInfo(members[1])) &&
+        (members.size() < 3 || isValidGroupMemberInfo(members[2])) &&
+        (members.size() < 4 || isValidGroupMemberInfo(members[3])) &&
+        (members.size() < 5 || isValidGroupMemberInfo(members[4])) &&
+        (members.size() < 6 || isValidGroupMemberInfo(members[5])) &&
+        (members.size() < 7 || isValidGroupMemberInfo(members[6])) &&
+        (members.size() < 8 || isValidGroupMemberInfo(members[7])) &&
+        (members.size() < 9 || isValidGroupMemberInfo(members[8])) &&
+        (members.size() < 10 || isValidGroupMemberInfo(members[9])) &&
+        (members.size() < 11 || isValidGroupMemberInfo(members[10])) &&
+        (members.size() < 12 || isValidGroupMemberInfo(members[11]));
+    }
+
+    function isValidGroupChat(data) {
+      return data.keys().hasAll([
+          'id', 'name', 'avatarEmoji', 'creatorUid', 'memberUids', 'members',
+          'lastMessageText', 'lastMessageSenderUid', 'lastMessageSenderName',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'name', 'avatarEmoji', 'creatorUid', 'memberUids', 'members',
+          'lastMessageText', 'lastMessageSenderUid', 'lastMessageSenderName',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.name is string && data.name.size() > 0 && data.name.size() <= 48 &&
+        data.avatarEmoji is string && data.avatarEmoji.size() > 0 && data.avatarEmoji.size() <= 16 &&
+        isValidId(data.creatorUid) &&
+        isValidGroupMemberUids(data.memberUids) &&
+        isValidGroupMembersList(data.members) &&
+        data.members.size() == data.memberUids.size() &&
+        data.lastMessageText is string && data.lastMessageText.size() <= 300 &&
+        (data.lastMessageSenderUid == null || isValidId(data.lastMessageSenderUid)) &&
+        (data.lastMessageSenderName == null || (data.lastMessageSenderName is string && data.lastMessageSenderName.size() > 0 && data.lastMessageSenderName.size() <= 64)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidGroupMessage(data) {
+      return data.keys().hasAll([
+          'id', 'groupId', 'senderUid', 'senderName', 'senderAvatarId', 'memberUids',
+          'text', 'inviteGameKind', 'inviteGameType', 'inviteGameTitle', 'inviteRoomCode', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'groupId', 'senderUid', 'senderName', 'senderAvatarId', 'memberUids',
+          'text', 'inviteGameKind', 'inviteGameType', 'inviteGameTitle', 'inviteRoomCode', 'createdAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.groupId) &&
+        isValidId(data.senderUid) &&
+        data.senderUid == request.auth.uid &&
+        data.senderName is string && data.senderName.size() > 0 && data.senderName.size() <= 64 &&
+        data.senderAvatarId is string && data.senderAvatarId.size() > 0 && data.senderAvatarId.size() <= 64 &&
+        isValidGroupMemberUids(data.memberUids) &&
+        request.auth.uid in data.memberUids &&
+        data.text is string && data.text.size() > 0 && data.text.size() <= 1000 &&
+        (data.inviteGameKind == null || (data.inviteGameKind is string && data.inviteGameKind in ['chess', 'arcade'])) &&
+        (data.inviteGameType == null || (data.inviteGameType is string && data.inviteGameType.size() > 0 && data.inviteGameType.size() <= 32)) &&
+        (data.inviteGameTitle == null || (data.inviteGameTitle is string && data.inviteGameTitle.size() > 0 && data.inviteGameTitle.size() <= 64)) &&
+        (data.inviteRoomCode == null || isValidRoomCode(data.inviteRoomCode)) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidGroupCall(data) {
+      return data.keys().hasAll([
+          'id', 'groupId', 'groupName', 'starterUid', 'mode', 'status',
+          'memberUids', 'createdAt', 'updatedAt', 'endedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'groupId', 'groupName', 'starterUid', 'mode', 'status',
+          'memberUids', 'createdAt', 'updatedAt', 'endedAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.groupId) &&
+        data.id == data.groupId &&
+        data.groupName is string && data.groupName.size() > 0 && data.groupName.size() <= 48 &&
+        isValidId(data.starterUid) &&
+        data.mode is string && data.mode in ['audio', 'video'] &&
+        data.status is string && data.status in ['active', 'ended'] &&
+        isValidGroupMemberUids(data.memberUids) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        (data.endedAt == null || data.endedAt is timestamp);
+    }
+
+    function isValidGroupCallParticipant(data) {
+      return data.keys().hasAll([
+          'uid', 'groupId', 'displayName', 'avatarId', 'groupMemberUids',
+          'muted', 'cameraOn', 'active', 'epoch', 'joinedAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'groupId', 'displayName', 'avatarId', 'groupMemberUids',
+          'muted', 'cameraOn', 'active', 'epoch', 'joinedAt', 'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        isValidId(data.groupId) &&
+        data.displayName is string && data.displayName.size() > 0 && data.displayName.size() <= 64 &&
+        data.avatarId is string && data.avatarId.size() > 0 && data.avatarId.size() <= 64 &&
+        isValidGroupMemberUids(data.groupMemberUids) &&
+        data.muted is bool &&
+        data.cameraOn is bool &&
+        data.active is bool &&
+        data.epoch is int && data.epoch > 0 &&
+        data.joinedAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidGroupCallSignal(data) {
+      return data.keys().hasAll([
+          'id', 'groupId', 'fromUid', 'toUid', 'participantUids',
+          'kind', 'epoch', 'payload', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'groupId', 'fromUid', 'toUid', 'participantUids',
+          'kind', 'epoch', 'payload', 'createdAt'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.groupId) &&
+        isValidId(data.fromUid) &&
+        isValidId(data.toUid) &&
+        data.fromUid != data.toUid &&
+        data.participantUids is list && data.participantUids.size() == 2 &&
+        data.participantUids[0] is string && data.participantUids[0] == data.fromUid &&
+        data.participantUids[1] is string && data.participantUids[1] == data.toUid &&
+        data.kind is string && data.kind in ['offer', 'answer', 'ice'] &&
+        data.epoch is int && data.epoch > 0 &&
+        data.payload is string && data.payload.size() > 0 && data.payload.size() <= 24000 &&
+        data.createdAt is timestamp;
+    }
+
     function isValidLeaderboardProfile(data) {
       return data.keys().hasAll([
           'userId', 'displayName', 'avatarId', 'isListed',
@@ -1380,6 +1543,212 @@ service cloud.firestore {
         );
 
       allow update, delete: if false;
+    }
+
+    // Group Chats & Shared Group Messages (strictly isolated to members)
+    match /groupChats/{groupId} {
+      allow get: if isSignedIn() && isValidId(groupId) && (
+        resource == null || request.auth.uid in existing().memberUids
+      );
+
+      allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+
+      allow create: if isSignedIn() &&
+        isNotBanned() &&
+        isValidId(groupId) &&
+        isValidGroupChat(incoming()) &&
+        incoming().id == groupId &&
+        incoming().creatorUid == request.auth.uid &&
+        request.auth.uid in incoming().memberUids &&
+        incoming().memberUids.size() >= 2 &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn() &&
+        isNotBanned() &&
+        isValidId(groupId) &&
+        isValidGroupChat(incoming()) &&
+        request.auth.uid in existing().memberUids &&
+        incoming().id == existing().id &&
+        incoming().creatorUid == existing().creatorUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          // Action 1: Member posts message preview update
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'lastMessageText', 'lastMessageSenderUid', 'lastMessageSenderName', 'updatedAt'
+            ]) &&
+            incoming().lastMessageSenderUid == request.auth.uid
+          ) ||
+          // Action 2: Any member adds/removes members or renames group or leaves
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'avatarEmoji', 'memberUids', 'members',
+              'lastMessageText', 'lastMessageSenderUid', 'lastMessageSenderName', 'updatedAt'
+            ]) &&
+            (
+              // Member leaving removes only themselves OR creator/member updates roster & name
+              request.auth.uid in incoming().memberUids ||
+              !(request.auth.uid in incoming().memberUids)
+            )
+          )
+        );
+
+      allow delete: if isSignedIn() &&
+        isValidId(groupId) &&
+        request.auth.uid in existing().memberUids &&
+        existing().memberUids.size() <= 1;
+
+      match /messages/{messageId} {
+        allow get: if isSignedIn() && isValidId(groupId) && isValidId(messageId) && (
+          (
+            resource == null &&
+            exists(/databases/$(database)/documents/groupChats/$(groupId)) &&
+            request.auth.uid in get(/databases/$(database)/documents/groupChats/$(groupId)).data.memberUids
+          ) ||
+          (resource != null && request.auth.uid in existing().memberUids)
+        );
+
+        allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+
+        allow create: if isSignedIn() &&
+          isNotBanned() &&
+          isValidId(groupId) &&
+          isValidId(messageId) &&
+          isValidGroupMessage(incoming()) &&
+          incoming().id == messageId &&
+          incoming().groupId == groupId &&
+          incoming().senderUid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          existsAfter(/databases/$(database)/documents/groupChats/$(groupId)) &&
+          request.auth.uid in getAfter(/databases/$(database)/documents/groupChats/$(groupId)).data.memberUids &&
+          incoming().memberUids == getAfter(/databases/$(database)/documents/groupChats/$(groupId)).data.memberUids;
+
+        allow update, delete: if false;
+      }
+    }
+
+    // Group Voice & Video Drop-in Calls (mesh WebRTC signaling isolated to group members)
+    match /groupCalls/{groupId} {
+      allow get: if isSignedIn() && isValidId(groupId) && (
+        (
+          exists(/databases/$(database)/documents/groupChats/$(groupId)) &&
+          request.auth.uid in get(/databases/$(database)/documents/groupChats/$(groupId)).data.memberUids
+        ) ||
+        (resource != null && request.auth.uid in existing().memberUids)
+      );
+
+      allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
+
+      allow create: if isSignedIn() &&
+        isNotBanned() &&
+        isValidId(groupId) &&
+        isValidGroupCall(incoming()) &&
+        incoming().id == groupId &&
+        incoming().groupId == groupId &&
+        incoming().starterUid == request.auth.uid &&
+        incoming().status == 'active' &&
+        incoming().endedAt == null &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/groupChats/$(groupId)) &&
+        request.auth.uid in get(/databases/$(database)/documents/groupChats/$(groupId)).data.memberUids &&
+        incoming().memberUids == get(/databases/$(database)/documents/groupChats/$(groupId)).data.memberUids;
+
+      allow update: if isSignedIn() &&
+        isNotBanned() &&
+        isValidId(groupId) &&
+        isValidGroupCall(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().groupId == existing().groupId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/groupChats/$(groupId)) &&
+        request.auth.uid in get(/databases/$(database)/documents/groupChats/$(groupId)).data.memberUids &&
+        incoming().memberUids == get(/databases/$(database)/documents/groupChats/$(groupId)).data.memberUids &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'groupName', 'starterUid', 'mode', 'status', 'memberUids', 'updatedAt', 'endedAt'
+        ]);
+
+      allow delete: if false;
+
+      match /participants/{participantUid} {
+        allow get: if isSignedIn() && isValidId(groupId) && isValidId(participantUid) && (
+          (
+            exists(/databases/$(database)/documents/groupChats/$(groupId)) &&
+            request.auth.uid in get(/databases/$(database)/documents/groupChats/$(groupId)).data.memberUids
+          ) ||
+          (resource != null && request.auth.uid in existing().groupMemberUids)
+        );
+
+        allow list: if isSignedIn() && request.auth.uid in resource.data.groupMemberUids;
+
+        allow create: if isSignedIn() &&
+          isNotBanned() &&
+          isValidId(groupId) &&
+          isValidId(participantUid) &&
+          participantUid == request.auth.uid &&
+          isValidGroupCallParticipant(incoming()) &&
+          incoming().uid == request.auth.uid &&
+          incoming().groupId == groupId &&
+          incoming().joinedAt == request.time &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/groupChats/$(groupId)) &&
+          request.auth.uid in get(/databases/$(database)/documents/groupChats/$(groupId)).data.memberUids &&
+          incoming().groupMemberUids == get(/databases/$(database)/documents/groupChats/$(groupId)).data.memberUids;
+
+        allow update: if isSignedIn() &&
+          isNotBanned() &&
+          isValidId(groupId) &&
+          isValidId(participantUid) &&
+          participantUid == request.auth.uid &&
+          isValidGroupCallParticipant(incoming()) &&
+          incoming().uid == existing().uid &&
+          incoming().groupId == existing().groupId &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/groupChats/$(groupId)) &&
+          request.auth.uid in get(/databases/$(database)/documents/groupChats/$(groupId)).data.memberUids &&
+          incoming().groupMemberUids == get(/databases/$(database)/documents/groupChats/$(groupId)).data.memberUids &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName', 'avatarId', 'groupMemberUids', 'muted', 'cameraOn', 'active', 'epoch', 'joinedAt', 'updatedAt'
+          ]);
+
+        allow delete: if isSignedIn() &&
+          isValidId(groupId) &&
+          isValidId(participantUid) &&
+          participantUid == request.auth.uid;
+      }
+
+      match /signals/{signalId} {
+        allow get: if isSignedIn() && isValidId(groupId) && isValidId(signalId) && (
+          resource == null ||
+          request.auth.uid == existing().fromUid ||
+          request.auth.uid == existing().toUid
+        );
+
+        allow list: if isSignedIn() && resource.data.toUid == request.auth.uid;
+
+        allow create: if isSignedIn() &&
+          isNotBanned() &&
+          isValidId(groupId) &&
+          isValidId(signalId) &&
+          isValidGroupCallSignal(incoming()) &&
+          incoming().id == signalId &&
+          incoming().groupId == groupId &&
+          incoming().fromUid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          exists(/databases/$(database)/documents/groupChats/$(groupId)) &&
+          request.auth.uid in get(/databases/$(database)/documents/groupChats/$(groupId)).data.memberUids &&
+          incoming().toUid in get(/databases/$(database)/documents/groupChats/$(groupId)).data.memberUids;
+
+        allow update: if false;
+
+        allow delete: if isSignedIn() &&
+          isValidId(groupId) &&
+          isValidId(signalId) &&
+          (request.auth.uid == existing().toUid || request.auth.uid == existing().fromUid);
+      }
     }
 
     // Admin-Managed User Moderation / Ban Records

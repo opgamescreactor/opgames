@@ -12,11 +12,13 @@ import { useAuth } from './AuthContext';
 import {
   ChatProfile,
   ChatThread,
+  GroupChat,
   UserContact,
   deriveFriendCode,
-  subscribeDiscoverableProfiles,
+  fetchDiscoverableProfilesCached,
   subscribeMyChatThreads,
   subscribeMyContacts,
+  subscribeMyGroupChats,
   timestampToMs
 } from '../services/chatService';
 import {
@@ -59,8 +61,10 @@ export interface AppToast {
   title: string;
   body: string;
   avatarId?: string;
+  emoji?: string;
   createdAt: number;
   chatTarget?: ChatPeerTarget;
+  groupId?: string;
   targetSpace?: 'chess' | 'rooms';
   roomCode?: string;
   invite?: GameInvite;
@@ -74,6 +78,9 @@ interface NotificationContextValue {
   dismissToast: (id: string) => void;
   contacts: UserContact[];
   directoryProfiles: ChatProfile[];
+  refreshDirectoryProfiles: (force?: boolean) => Promise<ChatProfile[]>;
+  directThreads: ChatThread[];
+  groupChats: GroupChat[];
   allInvites: GameInvite[];
   incomingInvites: GameInvite[];
   outgoingInvites: GameInvite[];
@@ -86,7 +93,10 @@ interface NotificationContextValue {
   clearPendingArcadeJoinCode: () => void;
   pendingChatTarget: ChatPeerTarget | null;
   clearPendingChatTarget: () => void;
-  setChatOpenState: (open: boolean, activePartnerUid: string | null) => void;
+  pendingGroupId: string | null;
+  openGroupChat: (groupId: string) => void;
+  clearPendingGroupId: () => void;
+  setChatOpenState: (open: boolean, activePartnerUid: string | null, activeGroupId?: string | null) => void;
   trackedChessRoom: TrackedChessRoom | null;
   setTrackedChessRoom: (room: TrackedChessRoom | null) => void;
   trackedArcadeRoom: TrackedArcadeRoom | null;
@@ -126,6 +136,8 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
   const [toasts, setToasts] = useState<AppToast[]>([]);
   const [contacts, setContacts] = useState<UserContact[]>([]);
   const [directoryProfiles, setDirectoryProfiles] = useState<ChatProfile[]>([]);
+  const [directThreads, setDirectThreads] = useState<ChatThread[]>([]);
+  const [groupChats, setGroupChats] = useState<GroupChat[]>([]);
   const [invites, setInvites] = useState<GameInvite[]>([]);
 
   const [pendingChessJoinCode, setPendingChessJoinCode] = useState<string | null>(null);
@@ -133,14 +145,16 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
   const [pendingArcadeJoinCode, setPendingArcadeJoinCode] = useState<string | null>(null);
   const [pendingArcadePreferredTeam, setPendingArcadePreferredTeam] = useState<ArcadePlayer | null>(null);
   const [pendingChatTarget, setPendingChatTarget] = useState<ChatPeerTarget | null>(null);
+  const [pendingGroupId, setPendingGroupId] = useState<string | null>(null);
   const [lastAcceptedInvite, setLastAcceptedInvite] = useState<GameInvite | null>(null);
 
   const [trackedChessRoom, setTrackedChessRoomState] = useState<TrackedChessRoom | null>(null);
   const [trackedArcadeRoom, setTrackedArcadeRoomState] = useState<TrackedArcadeRoom | null>(null);
 
-  const chatOpenRef = useRef<{ isOpen: boolean; partnerUid: string | null }>({
+  const chatOpenRef = useRef<{ isOpen: boolean; partnerUid: string | null; groupId: string | null }>({
     isOpen: false,
-    partnerUid: null
+    partnerUid: null,
+    groupId: null
   });
   const activeSpaceRef = useRef<AppSpaceType>(activeSpace);
   activeSpaceRef.current = activeSpace;
@@ -150,6 +164,9 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
 
   const threadVersionMapRef = useRef<Map<string, number>>(new Map());
   const threadsInitializedRef = useRef(false);
+
+  const groupVersionMapRef = useRef<Map<string, number>>(new Map());
+  const groupsInitializedRef = useRef(false);
 
   const seenInviteIdsRef = useRef<Set<string>>(new Set());
   const outgoingStatusRef = useRef<Map<string, string>>(new Map());
@@ -211,10 +228,11 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
         createdAt: Date.now()
       };
       setToasts(prev => {
-        // Replace older toast of same room/invite/sender to keep tray clean
+        // Replace older toast of same room/invite/sender/group to keep tray clean
         const filtered = prev.filter(item => {
           if (toast.invite && item.invite?.id === toast.invite.id) return false;
           if (toast.chatTarget && item.chatTarget?.userId === toast.chatTarget.userId) return false;
+          if (toast.groupId && item.groupId === toast.groupId) return false;
           if (toast.roomCode && item.roomCode === toast.roomCode && item.kind === toast.kind) return false;
           return true;
         });
@@ -230,24 +248,47 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
     [playNotificationChime]
   );
 
-  // Subscribe to directory, contacts, chat threads (for "____ texted you"), and game invites
+  const refreshDirectoryProfiles = useCallback(
+    async (force = false): Promise<ChatProfile[]> => {
+      if (!isFirebaseReady || !myUid) {
+        setDirectoryProfiles([]);
+        return [];
+      }
+      try {
+        const list = await fetchDiscoverableProfilesCached(force);
+        setDirectoryProfiles(list);
+        return list;
+      } catch {
+        return directoryProfiles;
+      }
+    },
+    [isFirebaseReady, myUid]
+  );
+
+  // Subscribe to contacts, shared chat threads, group chats, game invites, and fetch cached directory once on sign-in
   useEffect(() => {
     if (!isFirebaseReady || !myUid) {
       setContacts([]);
       setDirectoryProfiles([]);
+      setDirectThreads([]);
+      setGroupChats([]);
       setInvites([]);
       threadsInitializedRef.current = false;
       threadVersionMapRef.current.clear();
+      groupsInitializedRef.current = false;
+      groupVersionMapRef.current.clear();
       invitesInitializedRef.current = false;
       seenInviteIdsRef.current.clear();
       outgoingStatusRef.current.clear();
       return;
     }
 
-    const unsubDir = subscribeDiscoverableProfiles(
-      list => setDirectoryProfiles(list),
-      () => {}
-    );
+    let cancelled = false;
+    void fetchDiscoverableProfilesCached(false)
+      .then((list) => {
+        if (!cancelled) setDirectoryProfiles(list);
+      })
+      .catch(() => {});
 
     const unsubContacts = subscribeMyContacts(
       myUid,
@@ -258,6 +299,7 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
     const unsubThreads = subscribeMyChatThreads(
       myUid,
       (threadList: ChatThread[]) => {
+        setDirectThreads(threadList);
         if (!threadsInitializedRef.current) {
           threadsInitializedRef.current = true;
           for (const t of threadList) {
@@ -297,6 +339,48 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
                 friendCode: deriveFriendCode(senderUid),
                 avatarId: senderAvatar
               }
+            },
+            8000
+          );
+        }
+      },
+      () => {}
+    );
+
+    const unsubGroups = subscribeMyGroupChats(
+      myUid,
+      (groupsList: GroupChat[]) => {
+        setGroupChats(groupsList);
+        if (!groupsInitializedRef.current) {
+          groupsInitializedRef.current = true;
+          for (const g of groupsList) {
+            groupVersionMapRef.current.set(g.id, timestampToMs(g.updatedAt));
+          }
+          return;
+        }
+
+        for (const g of groupsList) {
+          const prevMs = groupVersionMapRef.current.get(g.id) || 0;
+          const nextMs = timestampToMs(g.updatedAt) || Date.now();
+          if (nextMs <= prevMs) continue;
+          groupVersionMapRef.current.set(g.id, nextMs);
+
+          const senderUid = g.lastMessageSenderUid;
+          if (!senderUid || senderUid === myUid || !g.lastMessageText) continue;
+
+          const viewingSameGroup =
+            chatOpenRef.current.isOpen &&
+            chatOpenRef.current.groupId === g.id &&
+            (typeof document === 'undefined' || document.visibilityState === 'visible');
+          if (viewingSameGroup) continue;
+
+          pushToast(
+            {
+              kind: 'chat',
+              title: `${g.name}: ${g.lastMessageSenderName || 'Member'}`,
+              body: g.lastMessageText,
+              emoji: g.avatarEmoji || '🍉',
+              groupId: g.id
             },
             8000
           );
@@ -372,9 +456,10 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
     );
 
     return () => {
-      unsubDir();
+      cancelled = true;
       unsubContacts();
       unsubThreads();
+      unsubGroups();
       unsubInvites();
     };
   }, [isFirebaseReady, myUid, pushToast]);
@@ -495,9 +580,12 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
     return () => unsub();
   }, [trackedArcadeRoom, isFirebaseReady, activeSpace, pushToast]);
 
-  const setChatOpenState = useCallback((open: boolean, activePartnerUid: string | null) => {
-    chatOpenRef.current = { isOpen: open, partnerUid: activePartnerUid };
-  }, []);
+  const setChatOpenState = useCallback(
+    (open: boolean, activePartnerUid: string | null, activeGroupId: string | null = null) => {
+      chatOpenRef.current = { isOpen: open, partnerUid: activePartnerUid, groupId: activeGroupId };
+    },
+    []
+  );
 
   const setTrackedChessRoom = useCallback((room: TrackedChessRoom | null) => {
     setTrackedChessRoomState(prev => {
@@ -521,7 +609,17 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
 
   const openChatWithPeer = useCallback(
     (peer: ChatPeerTarget) => {
+      setPendingGroupId(null);
       setPendingChatTarget(peer);
+      onOpenChat();
+    },
+    [onOpenChat]
+  );
+
+  const openGroupChat = useCallback(
+    (groupId: string) => {
+      setPendingChatTarget(null);
+      setPendingGroupId(groupId);
       onOpenChat();
     },
     [onOpenChat]
@@ -612,6 +710,9 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
       dismissToast,
       contacts,
       directoryProfiles,
+      refreshDirectoryProfiles,
+      directThreads,
+      groupChats,
       allInvites: invites,
       incomingInvites,
       outgoingInvites,
@@ -630,6 +731,9 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
       },
       pendingChatTarget,
       clearPendingChatTarget: () => setPendingChatTarget(null),
+      pendingGroupId,
+      openGroupChat,
+      clearPendingGroupId: () => setPendingGroupId(null),
       setChatOpenState,
       trackedChessRoom,
       setTrackedChessRoom,
@@ -648,6 +752,9 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
       dismissToast,
       contacts,
       directoryProfiles,
+      refreshDirectoryProfiles,
+      directThreads,
+      groupChats,
       invites,
       incomingInvites,
       outgoingInvites,
@@ -657,6 +764,8 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
       pendingArcadeJoinCode,
       pendingArcadePreferredTeam,
       pendingChatTarget,
+      pendingGroupId,
+      openGroupChat,
       setChatOpenState,
       trackedChessRoom,
       setTrackedChessRoom,

@@ -13,15 +13,28 @@ import {
   CALL_SESSIONS_COLLECTION,
   CallMediaMode,
   CallSessionDoc,
+  GroupCallDoc,
+  GroupCallParticipantDoc,
+  GroupCallSignalDoc,
   RTC_CONFIG,
   addIceCandidateDoc,
   answerCallSessionDoc,
   createCallSessionDoc,
+  deleteGroupCallSignal,
   generateCallId,
+  leaveGroupCallParticipant,
+  markGroupCallEndedIfEmpty,
+  sendGroupCallSignal,
+  startOrJoinGroupCallRoom,
   subscribeCallCandidates,
   subscribeCallSession,
+  subscribeGroupCallParticipants,
+  subscribeGroupCallRoom,
   subscribeIncomingCalls,
-  updateCallSessionStatus
+  subscribeIncomingGroupSignals,
+  updateCallSessionStatus,
+  updateGroupCallParticipantMedia,
+  upsertGroupCallParticipant
 } from '../services/callService';
 
 export type ActiveCallPhase =
@@ -39,24 +52,58 @@ export interface StartCallParams {
   contextLabel?: string;
 }
 
+export interface StartGroupCallParams {
+  groupId: string;
+  groupName: string;
+  memberUids: string[];
+  mode: CallMediaMode;
+}
+
+export interface RemotePeerMedia {
+  uid: string;
+  displayName: string;
+  avatarId: string;
+  muted: boolean;
+  cameraOn: boolean;
+  stream: MediaStream | null;
+  connectionState: RTCPeerConnectionState;
+}
+
+interface MeshPeerEntry {
+  pc: RTCPeerConnection;
+  remoteStream: MediaStream;
+  epoch: number;
+  offerSent: boolean;
+  pendingIce: RTCIceCandidateInit[];
+  connectionState: RTCPeerConnectionState;
+}
+
 interface CallContextValue {
   callPhase: ActiveCallPhase;
   activeSession: CallSessionDoc | null;
   incomingRingSession: CallSessionDoc | null;
+  activeGroupCall: GroupCallDoc | null;
+  groupParticipants: GroupCallParticipantDoc[];
+  remotePeers: RemotePeerMedia[];
   localStream: MediaStream | null;
   remoteStream: MediaStream | null;
   isMuted: boolean;
   isCameraOff: boolean;
   isMinimized: boolean;
+  isFullscreen: boolean;
   callError: string | null;
   elapsedSeconds: number;
   startCall: (params: StartCallParams) => Promise<void>;
+  startGroupCall: (params: StartGroupCallParams) => Promise<void>;
+  joinGroupCall: (params: StartGroupCallParams) => Promise<void>;
   acceptIncomingCall: (modeOverride?: CallMediaMode) => Promise<void>;
   declineIncomingCall: () => Promise<void>;
   endCall: () => Promise<void>;
   toggleMute: () => void;
   toggleCamera: () => void;
   setMinimized: (val: boolean) => void;
+  setFullscreen: (val: boolean) => void;
+  toggleFullscreen: () => void;
   clearCallError: () => void;
 }
 
@@ -80,14 +127,21 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [callPhase, setCallPhase] = useState<ActiveCallPhase>('idle');
   const [activeSession, setActiveSession] = useState<CallSessionDoc | null>(null);
   const [incomingQueue, setIncomingQueue] = useState<CallSessionDoc[]>([]);
+
+  const [activeGroupCall, setActiveGroupCall] = useState<GroupCallDoc | null>(null);
+  const [groupParticipants, setGroupParticipants] = useState<GroupCallParticipantDoc[]>([]);
+  const [peerStreamsVersion, setPeerStreamsVersion] = useState(0);
+
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
   const [isMuted, setIsMuted] = useState(false);
   const [isCameraOff, setIsCameraOff] = useState(false);
-  const [isMinimized, setIsMinimized] = useState(false);
+  const [isMinimized, setIsMinimizedState] = useState(false);
+  const [isFullscreen, setIsFullscreenState] = useState(false);
   const [callError, setCallError] = useState<string | null>(null);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
 
+  // 1v1 WebRTC refs
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
   const activeCallIdRef = useRef<string | null>(null);
@@ -101,8 +155,48 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const ringAudioCtxRef = useRef<AudioContext | null>(null);
   const dismissedIncomingIdsRef = useRef<Set<string>>(new Set());
 
+  // Group Mesh WebRTC refs
+  const activeGroupIdRef = useRef<string | null>(null);
+  const activeGroupMetaRef = useRef<{ groupName: string; memberUids: string[] }>({
+    groupName: 'Group Call',
+    memberUids: []
+  });
+  const myGroupEpochRef = useRef<number>(0);
+  const groupRoomUnsubRef = useRef<(() => void) | null>(null);
+  const groupPartsUnsubRef = useRef<(() => void) | null>(null);
+  const groupSignalsUnsubRef = useRef<(() => void) | null>(null);
+  const meshPeersRef = useRef<Map<string, MeshPeerEntry>>(new Map());
+  const seenGroupSignalIdsRef = useRef<Set<string>>(new Set());
+  const groupParticipantsRef = useRef<GroupCallParticipantDoc[]>([]);
+  const isMutedRef = useRef(false);
+  const isCameraOffRef = useRef(false);
+  isMutedRef.current = isMuted;
+  isCameraOffRef.current = isCameraOff;
+
+  const setMinimized = useCallback((val: boolean) => {
+    setIsMinimizedState(val);
+    if (val) {
+      setIsFullscreenState(false);
+    }
+  }, []);
+
+  const setFullscreen = useCallback((val: boolean) => {
+    setIsFullscreenState(val);
+    if (val) {
+      setIsMinimizedState(false);
+    }
+  }, []);
+
+  const toggleFullscreen = useCallback(() => {
+    setIsFullscreenState((prev) => {
+      const next = !prev;
+      if (next) setIsMinimizedState(false);
+      return next;
+    });
+  }, []);
+
   const incomingRingSession = useMemo(() => {
-    if (activeSession && callPhase !== 'idle') return null;
+    if ((activeSession || activeGroupCall) && callPhase !== 'idle') return null;
     return (
       incomingQueue.find(
         (s) =>
@@ -111,7 +205,19 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
           !dismissedIncomingIdsRef.current.has(s.id)
       ) || null
     );
-  }, [incomingQueue, myUid, activeSession, callPhase]);
+  }, [incomingQueue, myUid, activeSession, activeGroupCall, callPhase]);
+
+  const closeSingleMeshPeer = useCallback((peerUid: string) => {
+    const entry = meshPeersRef.current.get(peerUid);
+    if (!entry) return;
+    try {
+      entry.pc.ontrack = null;
+      entry.pc.onicecandidate = null;
+      entry.pc.onconnectionstatechange = null;
+      entry.pc.close();
+    } catch {}
+    meshPeersRef.current.delete(peerUid);
+  }, []);
 
   const cleanupPeerResources = useCallback(() => {
     if (ringTimeoutRef.current !== null) {
@@ -135,6 +241,29 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       } catch {}
       pcRef.current = null;
     }
+
+    if (groupRoomUnsubRef.current) {
+      groupRoomUnsubRef.current();
+      groupRoomUnsubRef.current = null;
+    }
+    if (groupPartsUnsubRef.current) {
+      groupPartsUnsubRef.current();
+      groupPartsUnsubRef.current = null;
+    }
+    if (groupSignalsUnsubRef.current) {
+      groupSignalsUnsubRef.current();
+      groupSignalsUnsubRef.current = null;
+    }
+    for (const uid of Array.from(meshPeersRef.current.keys())) {
+      closeSingleMeshPeer(uid);
+    }
+    meshPeersRef.current.clear();
+    seenGroupSignalIdsRef.current.clear();
+    groupParticipantsRef.current = [];
+    activeGroupIdRef.current = null;
+    activeGroupMetaRef.current = { groupName: 'Group Call', memberUids: [] };
+    myGroupEpochRef.current = 0;
+
     if (localStreamRef.current) {
       localStreamRef.current.getTracks().forEach((t) => {
         try {
@@ -151,12 +280,16 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
     activeCallIdRef.current = null;
     roleRef.current = null;
     setActiveSession(null);
+    setActiveGroupCall(null);
+    setGroupParticipants([]);
+    setPeerStreamsVersion((v) => v + 1);
     setCallPhase('idle');
     setIsMuted(false);
     setIsCameraOff(false);
-    setIsMinimized(false);
+    setIsMinimizedState(false);
+    setIsFullscreenState(false);
     setElapsedSeconds(0);
-  }, []);
+  }, [closeSingleMeshPeer]);
 
   // Call duration timer when connected
   useEffect(() => {
@@ -209,7 +342,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return () => window.clearInterval(timer);
   }, [incomingRingSession]);
 
-  // Global listener for incoming call sessions addressed to me
+  // Global listener for incoming 1v1 call sessions addressed to me
   useEffect(() => {
     if (!isFirebaseReady || !myUid) {
       setIncomingQueue([]);
@@ -239,7 +372,6 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
         });
         return { stream, videoEnabled: true };
       } catch (videoErr) {
-        // Graceful fallback to microphone-only if no webcam or camera permission denied
         try {
           const audioOnly = await navigator.mediaDevices.getUserMedia({
             audio: { echoCancellation: true, noiseSuppression: true },
@@ -283,7 +415,6 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
             remote.addTrack(ev.track);
           }
         }
-        // Trigger React consumers with fresh MediaStream wrapper reference when tracks arrive
         setRemoteStream(new MediaStream(remote.getTracks()));
       };
 
@@ -363,12 +494,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 } catch {}
               }
               pendingIceRef.current = [];
-              if (pcRef.current.connectionState === 'connected') {
-                setCallPhase('active');
-              } else {
-                // Keep showing active once signaling handshake finishes so timer/controls engage cleanly
-                setCallPhase('active');
-              }
+              setCallPhase('active');
             } catch (err) {
               setCallError(err instanceof Error ? err.message : 'Failed to connect call audio/video.');
             }
@@ -411,7 +537,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setCallError('Select another signed-in player to call.');
         return;
       }
-      if (activeCallIdRef.current) {
+      if (activeCallIdRef.current || activeGroupIdRef.current) {
         setCallError('Already in an active call. Hang up first to start another.');
         return;
       }
@@ -426,7 +552,8 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setLocalStream(stream);
         setIsMuted(false);
         setIsCameraOff(!videoEnabled);
-        setIsMinimized(false);
+        setIsMinimizedState(false);
+        setIsFullscreenState(false);
 
         activeCallIdRef.current = callId;
         roleRef.current = 'caller';
@@ -470,7 +597,6 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
         subscribeActiveCallSignals(callId);
 
-        // Auto-mark missed if unanswered after 60 seconds
         ringTimeoutRef.current = window.setTimeout(() => {
           if (activeCallIdRef.current === callId && roleRef.current === 'caller' && !appliedAnswerRef.current) {
             void updateCallSessionStatus(callId, 'missed');
@@ -499,6 +625,295 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
     ]
   );
 
+  // ----------------------- GROUP MESH CALL ENGINE -----------------------
+
+  const ensureGroupPeerConnection = useCallback(
+    (groupId: string, peerUid: string, peerEpoch: number, stream: MediaStream): MeshPeerEntry => {
+      const existing = meshPeersRef.current.get(peerUid);
+      if (existing && existing.epoch === peerEpoch) {
+        return existing;
+      }
+      if (existing) {
+        closeSingleMeshPeer(peerUid);
+      }
+
+      const pc = new RTCPeerConnection(RTC_CONFIG);
+      const remote = new MediaStream();
+      const entry: MeshPeerEntry = {
+        pc,
+        remoteStream: remote,
+        epoch: peerEpoch,
+        offerSent: false,
+        pendingIce: [],
+        connectionState: pc.connectionState
+      };
+      meshPeersRef.current.set(peerUid, entry);
+
+      stream.getTracks().forEach((track) => {
+        pc.addTrack(track, stream);
+      });
+
+      pc.ontrack = (ev) => {
+        if (ev.streams && ev.streams[0]) {
+          ev.streams[0].getTracks().forEach((t) => {
+            if (!entry.remoteStream.getTracks().some((ex) => ex.id === t.id)) {
+              entry.remoteStream.addTrack(t);
+            }
+          });
+        } else if (ev.track) {
+          if (!entry.remoteStream.getTracks().some((ex) => ex.id === ev.track.id)) {
+            entry.remoteStream.addTrack(ev.track);
+          }
+        }
+        entry.remoteStream = new MediaStream(entry.remoteStream.getTracks());
+        setPeerStreamsVersion((v) => v + 1);
+      };
+
+      pc.onicecandidate = (ev) => {
+        if (!ev.candidate || !myUid || activeGroupIdRef.current !== groupId) return;
+        void sendGroupCallSignal({
+          groupId,
+          fromUid: myUid,
+          toUid: peerUid,
+          kind: 'ice',
+          epoch: myGroupEpochRef.current || 1,
+          payload: JSON.stringify(ev.candidate.toJSON())
+        }).catch(() => {});
+      };
+
+      pc.onconnectionstatechange = () => {
+        entry.connectionState = pc.connectionState;
+        setPeerStreamsVersion((v) => v + 1);
+      };
+
+      return entry;
+    },
+    [myUid, closeSingleMeshPeer]
+  );
+
+  const handleIncomingGroupSignal = useCallback(
+    async (groupId: string, sig: GroupCallSignalDoc) => {
+      if (seenGroupSignalIdsRef.current.has(sig.id)) return;
+      seenGroupSignalIdsRef.current.add(sig.id);
+      if (activeGroupIdRef.current !== groupId || !myUid || sig.fromUid === myUid) return;
+
+      // Consume signal doc promptly to keep Firestore clean & avoid replays
+      void deleteGroupCallSignal(groupId, sig.id);
+
+      const stream = localStreamRef.current;
+      if (!stream) return;
+
+      const peerPart = groupParticipantsRef.current.find((p) => p.uid === sig.fromUid);
+      if (peerPart && sig.epoch < peerPart.epoch) {
+        return; // Stale signal from earlier session
+      }
+      const peerEpoch = peerPart?.epoch || sig.epoch || 1;
+      const entry = ensureGroupPeerConnection(groupId, sig.fromUid, peerEpoch, stream);
+
+      try {
+        if (sig.kind === 'offer') {
+          const offerDesc = JSON.parse(sig.payload) as RTCSessionDescriptionInit;
+          await entry.pc.setRemoteDescription(new RTCSessionDescription(offerDesc));
+          for (const cand of entry.pendingIce) {
+            try {
+              await entry.pc.addIceCandidate(new RTCIceCandidate(cand));
+            } catch {}
+          }
+          entry.pendingIce = [];
+          const answer = await entry.pc.createAnswer();
+          await entry.pc.setLocalDescription(answer);
+          await sendGroupCallSignal({
+            groupId,
+            fromUid: myUid,
+            toUid: sig.fromUid,
+            kind: 'answer',
+            epoch: myGroupEpochRef.current || 1,
+            payload: JSON.stringify({ type: answer.type, sdp: answer.sdp })
+          });
+        } else if (sig.kind === 'answer') {
+          if (entry.pc.signalingState === 'have-local-offer') {
+            const answerDesc = JSON.parse(sig.payload) as RTCSessionDescriptionInit;
+            await entry.pc.setRemoteDescription(new RTCSessionDescription(answerDesc));
+            for (const cand of entry.pendingIce) {
+              try {
+                await entry.pc.addIceCandidate(new RTCIceCandidate(cand));
+              } catch {}
+            }
+            entry.pendingIce = [];
+          }
+        } else if (sig.kind === 'ice') {
+          const cand = JSON.parse(sig.payload) as RTCIceCandidateInit;
+          if (entry.pc.remoteDescription) {
+            await entry.pc.addIceCandidate(new RTCIceCandidate(cand));
+          } else {
+            entry.pendingIce.push(cand);
+          }
+        }
+      } catch {
+        // Ignore transient WebRTC negotiation races
+      }
+    },
+    [myUid, ensureGroupPeerConnection]
+  );
+
+  const startOrJoinGroupCallInternal = useCallback(
+    async ({ groupId, groupName, memberUids, mode }: StartGroupCallParams) => {
+      setCallError(null);
+      if (!isFirebaseReady || !myUid) {
+        setCallError('Sign in to start or join a group call.');
+        return;
+      }
+      if (!groupId) {
+        setCallError('Select a valid group chat first.');
+        return;
+      }
+      if (activeCallIdRef.current || (activeGroupIdRef.current && activeGroupIdRef.current !== groupId)) {
+        setCallError('Leave your current call before joining another call.');
+        return;
+      }
+      if (activeGroupIdRef.current === groupId) {
+        setIsMinimizedState(false);
+        return;
+      }
+
+      const myName = profile?.displayName || user?.displayName || 'Player';
+      const myAvatar = profile?.avatarId || 'melon_classic';
+      const epoch = Math.max(1, Date.now());
+
+      try {
+        const { stream, videoEnabled } = await acquireUserMedia(mode);
+        localStreamRef.current = stream;
+        setLocalStream(stream);
+        setIsMuted(false);
+        setIsCameraOff(!videoEnabled);
+        setIsMinimizedState(false);
+        setIsFullscreenState(false);
+
+        activeGroupIdRef.current = groupId;
+        myGroupEpochRef.current = epoch;
+        setCallPhase('connecting');
+
+        const roomMeta = await startOrJoinGroupCallRoom({
+          groupId,
+          groupName,
+          starterUid: myUid,
+          mode,
+          memberUids
+        });
+        activeGroupMetaRef.current = roomMeta;
+
+        setActiveGroupCall({
+          id: groupId,
+          groupId,
+          groupName: roomMeta.groupName,
+          starterUid: myUid,
+          mode,
+          status: 'active',
+          memberUids: roomMeta.memberUids
+        });
+
+        await upsertGroupCallParticipant({
+          groupId,
+          uid: myUid,
+          displayName: myName,
+          avatarId: myAvatar,
+          groupMemberUids: roomMeta.memberUids,
+          muted: false,
+          cameraOn: videoEnabled,
+          active: true,
+          epoch
+        });
+
+        groupRoomUnsubRef.current?.();
+        groupRoomUnsubRef.current = subscribeGroupCallRoom(groupId, (room) => {
+          if (activeGroupIdRef.current !== groupId) return;
+          if (!room) return;
+          setActiveGroupCall(room);
+          activeGroupMetaRef.current = {
+            groupName: room.groupName,
+            memberUids: room.memberUids
+          };
+          if (room.status === 'ended') {
+            cleanupPeerResources();
+          }
+        });
+
+        groupSignalsUnsubRef.current?.();
+        groupSignalsUnsubRef.current = subscribeIncomingGroupSignals(groupId, myUid, (sig) => {
+          void handleIncomingGroupSignal(groupId, sig);
+        });
+
+        groupPartsUnsubRef.current?.();
+        groupPartsUnsubRef.current = subscribeGroupCallParticipants(groupId, myUid, (parts) => {
+          if (activeGroupIdRef.current !== groupId) return;
+          groupParticipantsRef.current = parts;
+          setGroupParticipants(parts);
+
+          const otherUids = new Set(parts.filter((p) => p.uid !== myUid).map((p) => p.uid));
+          for (const existingPeerUid of Array.from(meshPeersRef.current.keys())) {
+            if (!otherUids.has(existingPeerUid)) {
+              closeSingleMeshPeer(existingPeerUid);
+            }
+          }
+
+          const currentStream = localStreamRef.current;
+          if (!currentStream) return;
+
+          for (const p of parts) {
+            if (p.uid === myUid) continue;
+            const entry = ensureGroupPeerConnection(groupId, p.uid, p.epoch, currentStream);
+            // Deterministic glare prevention: lexicographically smaller UID sends offer
+            if (myUid < p.uid && !entry.offerSent) {
+              entry.offerSent = true;
+              void entry.pc
+                .createOffer({
+                  offerToReceiveAudio: true,
+                  offerToReceiveVideo: true
+                })
+                .then(async (offer) => {
+                  if (activeGroupIdRef.current !== groupId) return;
+                  await entry.pc.setLocalDescription(offer);
+                  await sendGroupCallSignal({
+                    groupId,
+                    fromUid: myUid,
+                    toUid: p.uid,
+                    kind: 'offer',
+                    epoch: myGroupEpochRef.current || 1,
+                    payload: JSON.stringify({ type: offer.type, sdp: offer.sdp })
+                  });
+                })
+                .catch(() => {
+                  entry.offerSent = false;
+                });
+            }
+          }
+          setPeerStreamsVersion((v) => v + 1);
+        });
+
+        setCallPhase('active');
+      } catch (err) {
+        cleanupPeerResources();
+        setCallError(
+          err instanceof Error
+            ? err.message
+            : `Could not join group ${mode === 'video' ? 'video' : 'voice'} call.`
+        );
+      }
+    },
+    [
+      isFirebaseReady,
+      myUid,
+      profile?.displayName,
+      profile?.avatarId,
+      user?.displayName,
+      acquireUserMedia,
+      cleanupPeerResources,
+      closeSingleMeshPeer,
+      ensureGroupPeerConnection,
+      handleIncomingGroupSignal
+    ]
+  );
+
   const acceptIncomingCall = useCallback(
     async (modeOverride?: CallMediaMode) => {
       const target = incomingRingSession;
@@ -513,7 +928,8 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setLocalStream(stream);
         setIsMuted(false);
         setIsCameraOff(!videoEnabled);
-        setIsMinimized(false);
+        setIsMinimizedState(false);
+        setIsFullscreenState(false);
 
         activeCallIdRef.current = target.id;
         roleRef.current = 'callee';
@@ -560,11 +976,17 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const endCall = useCallback(async () => {
     const callId = activeCallIdRef.current;
+    const groupId = activeGroupIdRef.current;
+    const groupMeta = { ...activeGroupMetaRef.current };
     cleanupPeerResources();
     if (callId) {
       await updateCallSessionStatus(callId, 'ended').catch(() => {});
     }
-  }, [cleanupPeerResources]);
+    if (groupId && myUid) {
+      await leaveGroupCallParticipant(groupId, myUid);
+      await markGroupCallEndedIfEmpty(groupId, groupMeta.memberUids, groupMeta.groupName);
+    }
+  }, [cleanupPeerResources, myUid]);
 
   const toggleMute = useCallback(() => {
     const stream = localStreamRef.current;
@@ -574,9 +996,18 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       stream.getAudioTracks().forEach((t) => {
         t.enabled = !next;
       });
+      if (activeGroupIdRef.current && myUid) {
+        void updateGroupCallParticipantMedia({
+          groupId: activeGroupIdRef.current,
+          uid: myUid,
+          groupMemberUids: activeGroupMetaRef.current.memberUids,
+          muted: next,
+          cameraOn: !isCameraOffRef.current
+        });
+      }
       return next;
     });
-  }, []);
+  }, [myUid]);
 
   const toggleCamera = useCallback(() => {
     const stream = localStreamRef.current;
@@ -588,16 +1019,55 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       videoTracks.forEach((t) => {
         t.enabled = !next;
       });
+      if (activeGroupIdRef.current && myUid) {
+        void updateGroupCallParticipantMedia({
+          groupId: activeGroupIdRef.current,
+          uid: myUid,
+          groupMemberUids: activeGroupMetaRef.current.memberUids,
+          muted: isMutedRef.current,
+          cameraOn: !next
+        });
+      }
       return next;
     });
-  }, []);
+  }, [myUid]);
+
+  // Derived list of remote peer streams for Group Calls UI
+  const remotePeers = useMemo<RemotePeerMedia[]>(() => {
+    void peerStreamsVersion;
+    if (!activeGroupCall || !myUid) return [];
+    return groupParticipants
+      .filter((p) => p.uid !== myUid)
+      .map((p) => {
+        const entry = meshPeersRef.current.get(p.uid);
+        return {
+          uid: p.uid,
+          displayName: p.displayName,
+          avatarId: p.avatarId,
+          muted: p.muted,
+          cameraOn: p.cameraOn,
+          stream: entry?.remoteStream || null,
+          connectionState: entry?.connectionState || 'new'
+        };
+      });
+  }, [activeGroupCall, groupParticipants, myUid, peerStreamsVersion]);
 
   // Ensure peer tracks & Firestore signaling doc close cleanly if tab closes
   useEffect(() => {
     const handleBeforeUnload = () => {
       const callId = activeCallIdRef.current;
-      if (callId && auth.currentUser?.uid) {
+      const groupId = activeGroupIdRef.current;
+      const uid = auth.currentUser?.uid;
+      if (callId && uid) {
         void updateCallSessionStatus(callId, 'ended').catch(() => {});
+      }
+      if (groupId && uid) {
+        void leaveGroupCallParticipant(groupId, uid);
+        void markGroupCallEndedIfEmpty(
+          groupId,
+          activeGroupMetaRef.current.memberUids,
+          activeGroupMetaRef.current.groupName
+        );
       }
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
@@ -612,43 +1082,58 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       callPhase,
       activeSession,
       incomingRingSession,
+      activeGroupCall,
+      groupParticipants,
+      remotePeers,
       localStream,
       remoteStream,
       isMuted,
       isCameraOff,
       isMinimized,
+      isFullscreen,
       callError,
       elapsedSeconds,
       startCall,
+      startGroupCall: startOrJoinGroupCallInternal,
+      joinGroupCall: startOrJoinGroupCallInternal,
       acceptIncomingCall,
       declineIncomingCall,
       endCall,
       toggleMute,
       toggleCamera,
-      setMinimized: setIsMinimized,
+      setMinimized,
+      setFullscreen,
+      toggleFullscreen,
       clearCallError: () => setCallError(null)
     }),
     [
       callPhase,
       activeSession,
       incomingRingSession,
+      activeGroupCall,
+      groupParticipants,
+      remotePeers,
       localStream,
       remoteStream,
       isMuted,
       isCameraOff,
       isMinimized,
+      isFullscreen,
       callError,
       elapsedSeconds,
       startCall,
+      startOrJoinGroupCallInternal,
       acceptIncomingCall,
       declineIncomingCall,
       endCall,
       toggleMute,
-      toggleCamera
+      toggleCamera,
+      setMinimized,
+      setFullscreen,
+      toggleFullscreen
     ]
   );
 
-  // Reference constant to avoid unused import lint warnings if tree-shaken
   void CALL_SESSIONS_COLLECTION;
 
   return <CallContext.Provider value={value}>{children}</CallContext.Provider>;

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Check,
   Gamepad2,
@@ -18,13 +18,20 @@ import { useAuth } from '../context/AuthContext';
 import { useNotifications } from '../context/NotificationContext';
 import { ThemeConfig, THEMES } from '../services/themeStore';
 import { AVATAR_PRESETS } from '../services/cloudSaveService';
-import { doc, getDoc } from 'firebase/firestore';
-import { auth, db, formatFriendlyFirestoreError, isFirestorePermissionError } from '../services/firebase';
+import { auth } from '../services/firebase';
 import { ARCADE_GAMES, ArcadeGameMeta, ArcadeGameType, getArcadeGameMeta } from '../utils/arcadeEngines';
-import { createFirestoreChessRoom, ensureChessFirebaseUid, signInGoogleForChess } from '../services/chessRoomService';
-import { createFirestoreArcadeRoom, ensureArcadeFirebaseUid, signInGoogleForArcade } from '../services/arcadeRoomService';
-import { cancelGameInvite, GameInvite, InviteGameKind, InviteGameType, sendGameInvite } from '../services/inviteService';
-import { createChatMessageId, deriveFriendCode, isProfileOnlineNow, sendDirectMessage } from '../services/chatService';
+import {
+  cancelGameInvite,
+  GameInvite,
+  InviteGameKind,
+  InviteGameType,
+  isValidInviteTargetUid
+} from '../services/inviteService';
+import {
+  refreshGoogleAuthForInvite,
+  sendGameInviteWithRoom
+} from '../services/inviteCoordinator';
+import { deriveFriendCode, isProfileOnlineNow } from '../services/chatService';
 
 interface InviteModalProps {
   isOpen: boolean;
@@ -74,6 +81,7 @@ export const InviteModal: React.FC<InviteModalProps> = ({
   const {
     contacts,
     directoryProfiles,
+    refreshDirectoryProfiles,
     incomingInvites,
     outgoingInvites,
     acceptGameInvite,
@@ -92,6 +100,7 @@ export const InviteModal: React.FC<InviteModalProps> = ({
   const [sendingToUid, setSendingToUid] = useState<string | null>(null);
   const [cancellingInviteId, setCancellingInviteId] = useState<string | null>(null);
   const [isRefreshingAuth, setIsRefreshingAuth] = useState(false);
+  const [isRefreshingDir, setIsRefreshingDir] = useState(false);
   const [forcePopupNext, setForcePopupNext] = useState(false);
   const [feedback, setFeedback] = useState<{
     kind: 'success' | 'error';
@@ -100,13 +109,20 @@ export const InviteModal: React.FC<InviteModalProps> = ({
     retryTarget?: InviteRecipient;
   } | null>(null);
 
-  const myUid = auth.currentUser?.uid || user?.uid || '';
+  const liveFirebaseUid = auth.currentUser?.uid || '';
+  const myUid = liveFirebaseUid || (user?.uid && isValidInviteTargetUid(user.uid) ? user.uid : '');
   const isFirebaseAuthenticated = Boolean(
-    myUid && (isSignedIn || auth.currentUser?.uid === myUid)
+    liveFirebaseUid || (isSignedIn && user?.uid && isValidInviteTargetUid(user.uid))
   );
   const myDisplayName =
     profile?.displayName || user?.displayName || 'Player';
   const myAvatarId = profile?.avatarId || 'melon_classic';
+
+  useEffect(() => {
+    if (isOpen && isFirebaseAuthenticated) {
+      void refreshDirectoryProfiles(false);
+    }
+  }, [isOpen, isFirebaseAuthenticated, refreshDirectoryProfiles]);
 
   const allGameOptions = useMemo<InviteGameOption[]>(() => {
     const arcadeOpts: InviteGameOption[] = ARCADE_GAMES.map((g: ArcadeGameMeta) => ({
@@ -171,7 +187,7 @@ export const InviteModal: React.FC<InviteModalProps> = ({
     const directoryMap = new Map(directoryProfiles.map(p => [p.userId, p]));
 
     for (const c of contacts) {
-      if (!c.contactUid || c.contactUid === myUid) continue;
+      if (!c.contactUid || c.contactUid === myUid || !isValidInviteTargetUid(c.contactUid)) continue;
       const dir = directoryMap.get(c.contactUid);
       map.set(c.contactUid, {
         uid: c.contactUid,
@@ -184,7 +200,7 @@ export const InviteModal: React.FC<InviteModalProps> = ({
     }
 
     for (const dir of directoryProfiles) {
-      if (!dir.userId || dir.userId === myUid) continue;
+      if (!dir.userId || dir.userId === myUid || !isValidInviteTargetUid(dir.userId)) continue;
       if (!map.has(dir.userId)) {
         map.set(dir.userId, {
           uid: dir.userId,
@@ -223,108 +239,43 @@ export const InviteModal: React.FC<InviteModalProps> = ({
   const handleSendInvite = async (recipient: InviteRecipient) => {
     setFeedback(null);
     setSendingToUid(recipient.uid);
-    let stage: 'room' | 'invite' = 'room';
-    let newlyCreatedCode = '';
     try {
-      let activeUid = '';
-      if (selectedGame.gameKind === 'chess') {
-        activeUid = await ensureChessFirebaseUid();
-      } else {
-        activeUid = await ensureArcadeFirebaseUid();
-      }
-
-      let roomCode = '';
-      if (reuseActiveRoom && matchingActiveRoomCode) {
-        try {
-          const coll = selectedGame.gameKind === 'chess' ? 'chessRooms' : 'arcadeRooms';
-          const existingSnap = await getDoc(doc(db, coll, matchingActiveRoomCode));
-          if (existingSnap.exists() && existingSnap.data()?.status !== 'finished') {
-            roomCode = matchingActiveRoomCode;
-          }
-        } catch {
-          // Fall back to creating a fresh room if active room check fails
-        }
-      }
-
-      if (!roomCode) {
-        if (selectedGame.gameKind === 'chess') {
-          const created = await createFirestoreChessRoom({
-            playerId: activeUid,
-            playerName: myDisplayName,
-            preferredColor: 'w',
-            timeControlId: 'none'
-          });
-          roomCode = created.code;
-        } else {
-          const created = await createFirestoreArcadeRoom({
-            gameType: selectedGame.gameType as ArcadeGameType,
-            playerId: activeUid,
-            playerName: myDisplayName,
-            preferredSeat: 'p1'
-          });
-          roomCode = created.code;
-        }
-        newlyCreatedCode = roomCode;
-      }
-
-      stage = 'invite';
-      await sendGameInvite({
-        fromUid: activeUid,
-        fromName: myDisplayName,
-        fromAvatarId: myAvatarId,
-        toUid: recipient.uid,
-        toName: recipient.displayName,
+      const result = await sendGameInviteWithRoom({
         gameKind: selectedGame.gameKind,
         gameType: selectedGame.gameType,
         gameTitle: selectedGame.gameTitle,
-        roomCode
-      });
-
-      // Notify recipient in chat as well (non-blocking if thread creation fails)
-      void sendDirectMessage({
-        myProfile: {
-          userId: activeUid,
+        sender: {
+          playerId: myUid,
           displayName: myDisplayName,
           avatarId: myAvatarId
         },
-        targetProfile: {
-          userId: recipient.uid,
+        target: {
+          uid: recipient.uid,
           displayName: recipient.displayName,
           avatarId: recipient.avatarId
         },
-        text: `🎮 Invited you to play ${selectedGame.gameTitle}! Tap Accept on your invite notification to join.`,
-        clientMessageId: createChatMessageId()
-      }).catch(() => {});
-
-      setForcePopupNext(false);
-      setFeedback({
-        kind: 'success',
-        text: `Invited ${recipient.displayName} to ${selectedGame.gameTitle} (Room ${roomCode}).`
+        existingRoomCode: reuseActiveRoom ? matchingActiveRoomCode : null,
+        alsoSendDirectChatNotice: true
       });
 
-      if (jumpOnSend) {
-        openGameRoom(selectedGame.gameKind === 'chess' ? 'chess' : 'rooms', roomCode);
-        onClose();
+      if (result.ok) {
+        setForcePopupNext(false);
+        setFeedback({
+          kind: 'success',
+          text: result.message
+        });
+        if (jumpOnSend && result.roomCode) {
+          openGameRoom(selectedGame.gameKind === 'chess' ? 'chess' : 'rooms', result.roomCode);
+          onClose();
+        }
+      } else {
+        setFeedback({
+          kind: 'error',
+          text: result.message,
+          authNeeded: result.authRequired,
+          retryTarget: result.authRequired ? recipient : undefined
+        });
       }
-    } catch (err) {
-      const authErr =
-        isFirestorePermissionError(err) ||
-        (err instanceof Error && err.name.includes('AuthRequired'));
-      const friendly = formatFriendlyFirestoreError(
-        err,
-        stage === 'room'
-          ? 'Could not create game room. Please try again.'
-          : 'Could not send invite. Please try again.'
-      );
-      setFeedback({
-        kind: 'error',
-        text:
-          newlyCreatedCode && stage === 'invite'
-            ? `Room ${newlyCreatedCode} is ready, but could not deliver the invite to ${recipient.displayName}. ${friendly}`
-            : friendly,
-        authNeeded: authErr,
-        retryTarget: authErr ? recipient : undefined
-      });
     } finally {
       setSendingToUid(null);
     }
@@ -336,11 +287,7 @@ export const InviteModal: React.FC<InviteModalProps> = ({
     const shouldForcePopup = forcePopupNext;
     setIsRefreshingAuth(true);
     try {
-      if (selectedGame.gameKind === 'chess') {
-        await signInGoogleForChess(shouldForcePopup);
-      } else {
-        await signInGoogleForArcade(shouldForcePopup);
-      }
+      await refreshGoogleAuthForInvite(selectedGame.gameKind, shouldForcePopup);
       setForcePopupNext(!shouldForcePopup);
       await handleSendInvite(retryTarget);
     } catch (err) {
@@ -353,6 +300,16 @@ export const InviteModal: React.FC<InviteModalProps> = ({
       });
     } finally {
       setIsRefreshingAuth(false);
+    }
+  };
+
+  const handleManualDirectoryRefresh = async () => {
+    if (isRefreshingDir) return;
+    setIsRefreshingDir(true);
+    try {
+      await refreshDirectoryProfiles(true);
+    } finally {
+      setIsRefreshingDir(false);
     }
   };
 
@@ -661,15 +618,26 @@ export const InviteModal: React.FC<InviteModalProps> = ({
                     <span>2. Invite Player ({recipients.length})</span>
                   </span>
 
-                  <label className="flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      checked={jumpOnSend}
-                      onChange={e => setJumpOnSend(e.target.checked)}
-                      className="accent-emerald-500 cursor-pointer"
-                    />
-                    <span>Open room</span>
-                  </label>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={isRefreshingDir}
+                      onClick={() => void handleManualDirectoryRefresh()}
+                      className="p-1.5 rounded-lg border border-white/10 bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white cursor-pointer disabled:opacity-50"
+                      title="Refresh online players list"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${isRefreshingDir ? 'animate-spin' : ''}`} />
+                    </button>
+                    <label className="flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={jumpOnSend}
+                        onChange={e => setJumpOnSend(e.target.checked)}
+                        className="accent-emerald-500 cursor-pointer"
+                      />
+                      <span>Open room</span>
+                    </label>
+                  </div>
                 </div>
 
                 <div className="relative">
