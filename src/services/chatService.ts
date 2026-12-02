@@ -32,7 +32,29 @@ const FRIEND_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const DISCOVERABLE_PREF_KEY = 'owen_chat_discoverable';
 const ONLINE_FRESHNESS_MS = 14 * 60 * 1000;
 const PRESENCE_SYNC_COOLDOWN_MS = 4 * 60 * 1000;
-const DIRECTORY_CACHE_TTL_MS = 2 * 60 * 1000;
+const DIRECTORY_CACHE_TTL_MS = 10 * 60 * 1000;
+const DIRECTORY_STORAGE_KEY = 'owen_dir_cache_v1';
+const CONTACTS_STORAGE_PREFIX = 'owen_contacts_cache_v1_';
+const THREADS_STORAGE_PREFIX = 'owen_threads_cache_v1_';
+const GROUPS_STORAGE_PREFIX = 'owen_groups_cache_v1_';
+
+function readLocalCache<T>(key: string, fallback: T): T {
+  if (typeof window === 'undefined' || !window.localStorage) return fallback;
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeLocalCache(key: string, value: unknown): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {}
+}
 
 // Tracks threadIds/groupIds confirmed to exist in Firestore so sends skip blocking pre-read RPCs
 const knownExistingThreads = new Set<string>();
@@ -41,8 +63,15 @@ const knownChatProfileExists = new Set<string>();
 let lastPresenceSyncMs = 0;
 let lastPresenceSignature = '';
 
-let cachedDirectoryProfiles: ChatProfile[] = [];
-let cachedDirectoryFetchedAt = 0;
+const initialDirCache = readLocalCache<{ fetchedAt?: number; list?: ChatProfile[] } | null>(
+  DIRECTORY_STORAGE_KEY,
+  null
+);
+let cachedDirectoryProfiles: ChatProfile[] = Array.isArray(initialDirCache?.list)
+  ? initialDirCache!.list!
+  : [];
+let cachedDirectoryFetchedAt =
+  typeof initialDirCache?.fetchedAt === 'number' ? initialDirCache.fetchedAt : 0;
 
 export function createChatMessageId(): string {
   return `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -406,7 +435,7 @@ export async function fetchDiscoverableProfilesCached(force = false): Promise<Ch
   const q = query(
     collection(db, CHAT_PROFILES_COLLECTION),
     where('discoverable', '==', true),
-    limit(40)
+    limit(25)
   );
 
   try {
@@ -420,6 +449,10 @@ export async function fetchDiscoverableProfilesCached(force = false): Promise<Ch
     });
     cachedDirectoryProfiles = list;
     cachedDirectoryFetchedAt = Date.now();
+    writeLocalCache(DIRECTORY_STORAGE_KEY, {
+      fetchedAt: cachedDirectoryFetchedAt,
+      list: list.slice(0, 25)
+    });
     return list;
   } catch (err) {
     if (isFirestoreQuotaError(err)) {
@@ -466,6 +499,16 @@ export function subscribeMyContacts(
     return () => {};
   }
 
+  const cacheKey = `${CONTACTS_STORAGE_PREFIX}${myUid}`;
+  const cachedContacts = readLocalCache<UserContact[]>(cacheKey, []);
+  if (cachedContacts.length > 0) {
+    onUpdate(cachedContacts);
+  }
+  if (isFirestoreQuotaCooldownActive()) {
+    onError?.(new Error('Daily cloud database quota reached — showing cached friends.'));
+    return () => {};
+  }
+
   const path = `users/${myUid}/contacts`;
   const coll = query(collection(db, 'users', myUid, 'contacts'), limit(50));
 
@@ -476,6 +519,7 @@ export function subscribeMyContacts(
       list.sort((a, b) =>
         (a.nickname || a.displayName || '').localeCompare(b.nickname || b.displayName || '')
       );
+      writeLocalCache(cacheKey, list);
       onUpdate(list);
     },
     (err) => {
@@ -583,7 +627,7 @@ export async function findChatProfileByCodeOrUid(
     } catch {}
   }
 
-  if (/^[a-zA-Z0-9_-]{12,128}$/.test(clean) && auth.currentUser) {
+  if (/^[a-zA-Z0-9_-]{12,128}$/.test(clean) && auth.currentUser && !isFirestoreQuotaCooldownActive()) {
     const path = `${CHAT_PROFILES_COLLECTION}/${clean}`;
     try {
       const snap = await getDoc(doc(db, CHAT_PROFILES_COLLECTION, clean));
@@ -591,7 +635,9 @@ export async function findChatProfileByCodeOrUid(
         return snap.data() as ChatProfile;
       }
     } catch (err) {
-      if (isPermissionDeniedError(err)) {
+      if (isFirestoreQuotaError(err)) {
+        markFirestoreQuotaCooldown();
+      } else if (isPermissionDeniedError(err)) {
         handleFirestoreError(err, OperationType.GET, path);
       }
     }
@@ -610,6 +656,16 @@ export function subscribeMyChatThreads(
     return () => {};
   }
 
+  const cacheKey = `${THREADS_STORAGE_PREFIX}${myUid}`;
+  const cachedThreads = readLocalCache<ChatThread[]>(cacheKey, []);
+  if (cachedThreads.length > 0) {
+    onUpdate(cachedThreads);
+  }
+  if (isFirestoreQuotaCooldownActive()) {
+    onError?.(new Error('Daily cloud database quota reached — showing cached chats.'));
+    return () => {};
+  }
+
   const q = query(
     collection(db, CHAT_THREADS_COLLECTION),
     where('participantUids', 'array-contains', myUid),
@@ -625,6 +681,7 @@ export function subscribeMyChatThreads(
         return t;
       });
       list.sort((a, b) => timestampToMs(b.updatedAt) - timestampToMs(a.updatedAt));
+      writeLocalCache(cacheKey, list);
       onUpdate(list);
     },
     (err) => {
@@ -960,6 +1017,16 @@ export function subscribeMyGroupChats(
     return () => {};
   }
 
+  const cacheKey = `${GROUPS_STORAGE_PREFIX}${myUid}`;
+  const cachedGroups = readLocalCache<GroupChat[]>(cacheKey, []);
+  if (cachedGroups.length > 0) {
+    onUpdate(cachedGroups);
+  }
+  if (isFirestoreQuotaCooldownActive()) {
+    onError?.(new Error('Daily cloud database quota reached — showing cached groups.'));
+    return () => {};
+  }
+
   const q = query(
     collection(db, GROUP_CHATS_COLLECTION),
     where('memberUids', 'array-contains', myUid),
@@ -975,6 +1042,7 @@ export function subscribeMyGroupChats(
         return g;
       });
       list.sort((a, b) => timestampToMs(b.updatedAt) - timestampToMs(a.updatedAt));
+      writeLocalCache(cacheKey, list);
       onUpdate(list);
     },
     (err) => {

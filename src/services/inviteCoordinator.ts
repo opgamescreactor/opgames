@@ -4,19 +4,20 @@ import {
   db,
   formatFriendlyFirestoreError,
   isFirestorePermissionError,
+  isFirestoreQuotaCooldownActive,
+  isFirestoreQuotaError,
+  markFirestoreQuotaCooldown,
   waitForAuthReady
 } from './firebase';
 import {
   ChessAuthRequiredError,
   createFirestoreChessRoom,
-  ensureChessFirebaseUid,
   sanitizeRoomCode,
   signInGoogleForChess
 } from './chessRoomService';
 import {
   ArcadeAuthRequiredError,
   createFirestoreArcadeRoom,
-  ensureArcadeFirebaseUid,
   sanitizeArcadeRoomCode,
   signInGoogleForArcade
 } from './arcadeRoomService';
@@ -31,6 +32,15 @@ import {
   sendDirectMessage,
   sendGroupMessage
 } from './chatService';
+import {
+  checkSameOriginServerSupported,
+  checkServerArcadeRoomExists,
+  checkServerChessRoomExists,
+  createServerArcadeRoom,
+  createServerChessRoom,
+  sendServerGameInvite,
+  sendServerGroupGameInvites
+} from './serverRelay';
 import type { ArcadeGameType } from '../utils/arcadeEngines';
 import type { PieceColor } from '../utils/chessEngine';
 import type { TeamMode, TeamSeat } from '../utils/teamModes';
@@ -53,6 +63,7 @@ export interface CoordinatedInviteResult {
   senderUid: string;
   createdNewRoom: boolean;
   inviteId?: string;
+  transport?: 'firestore' | 'server';
   authRequired?: boolean;
   message: string;
 }
@@ -93,7 +104,7 @@ export async function verifyLiveFirebaseInviteAuth(
 ): Promise<string> {
   await waitForAuthReady();
   const current = auth.currentUser;
-  if (current?.uid) {
+  if (current?.uid && !current.isAnonymous) {
     try {
       await current.getIdToken();
       return current.uid;
@@ -102,14 +113,18 @@ export async function verifyLiveFirebaseInviteAuth(
         await current.getIdToken(true);
         return current.uid;
       } catch {
-        // Fall through to unified auth check
+        // Fall through to Google sign-in prompt
       }
     }
   }
   if (gameKind === 'chess') {
-    return ensureChessFirebaseUid();
+    throw new ChessAuthRequiredError(
+      'Sign in with Google once to create a room and invite friends.'
+    );
   }
-  return ensureArcadeFirebaseUid();
+  throw new ArcadeAuthRequiredError(
+    'Sign in with Google once to create a room and invite friends.'
+  );
 }
 
 export async function refreshGoogleAuthForInvite(
@@ -124,8 +139,8 @@ export async function refreshGoogleAuthForInvite(
 
 /**
  * Unified 1-click invite pipeline shared across InviteModal, ChatBoxWidget,
- * ChessView, and MultiplayerArcadeView so clicking Invite never fails silently
- * or reuses a finished/full/stale room.
+ * ChessView, and MultiplayerArcadeView so clicking Invite works across both
+ * Firestore and the built-in Express/WebSocket fallback relay if Firestore daily quota runs out.
  */
 export async function sendGameInviteWithRoom(params: {
   gameKind: InviteGameKind;
@@ -134,6 +149,7 @@ export async function sendGameInviteWithRoom(params: {
   sender: InviteSenderInfo;
   target: InviteTargetInfo;
   existingRoomCode?: string | null;
+  preferServerTransport?: boolean;
   preferredChessSide?: 'w' | 'b' | 'random';
   preferredArcadeSeat?: 'p1' | 'p2' | 'random';
   chessTimeControlId?: string;
@@ -152,10 +168,113 @@ export async function sendGameInviteWithRoom(params: {
     };
   }
 
-  let stage: 'auth' | 'room' | 'invite' = 'auth';
+  const stage: { current: 'auth' | 'room' | 'invite' } = { current: 'auth' };
   let activeUid = '';
   let roomCode = '';
   let createdNewRoom = false;
+
+  const trySendViaServerRelay = async (
+    candidateCode: string,
+    safePlayerId: string,
+    safeName: string,
+    reasonErr?: unknown
+  ): Promise<CoordinatedInviteResult> => {
+    const supported = await checkSameOriginServerSupported(false);
+    if (!supported) {
+      if (reasonErr) throw reasonErr;
+      throw new Error('Daily cloud database quota reached — same-origin server relay is unavailable on this host.');
+    }
+
+    let serverCode = '';
+    let reusedServerRoom = false;
+
+    if (candidateCode.length >= 4) {
+      if (params.gameKind === 'chess') {
+        const probe = await checkServerChessRoomExists(candidateCode);
+        if (probe.exists && probe.joinable !== false) {
+          serverCode = candidateCode;
+          reusedServerRoom = true;
+        }
+      } else {
+        const probe = await checkServerArcadeRoomExists(candidateCode);
+        if (
+          probe.exists &&
+          probe.joinable !== false &&
+          (!probe.gameType || probe.gameType === params.gameType)
+        ) {
+          serverCode = candidateCode;
+          reusedServerRoom = true;
+        }
+      }
+    }
+
+    stage.current = 'room';
+    if (!serverCode) {
+      if (params.gameKind === 'chess') {
+        const created = await createServerChessRoom({
+          playerId: safePlayerId,
+          playerName: safeName,
+          preferredColor: params.preferredChessSide || 'w',
+          timeControlId: params.chessTimeControlId || 'none',
+          teamMode: params.teamMode || '1v1'
+        });
+        serverCode = created.code;
+        activeUid = created.uid || activeUid;
+      } else {
+        const created = await createServerArcadeRoom({
+          gameType: params.gameType as ArcadeGameType,
+          playerId: safePlayerId,
+          playerName: safeName,
+          preferredSeat: params.preferredArcadeSeat || 'p1',
+          teamMode: params.teamMode || '1v1'
+        });
+        serverCode = created.code;
+        activeUid = created.uid || activeUid;
+      }
+    }
+
+    roomCode = serverCode;
+    createdNewRoom = !reusedServerRoom;
+
+    stage.current = 'invite';
+    const serverInv = await sendServerGameInvite({
+      fromName: params.sender.displayName.trim() || 'Player',
+      fromAvatarId: params.sender.avatarId || 'melon_classic',
+      toUid: targetUid,
+      toName: params.target.displayName.trim() || 'Friend',
+      gameKind: params.gameKind,
+      gameType: params.gameType,
+      gameTitle: params.gameTitle,
+      roomCode: serverCode
+    });
+
+    if (params.alsoSendDirectChatNotice && !isFirestoreQuotaCooldownActive()) {
+      void sendDirectMessage({
+        myProfile: {
+          userId: activeUid,
+          displayName: params.sender.displayName.trim() || 'Player',
+          avatarId: params.sender.avatarId || 'melon_classic'
+        },
+        targetProfile: {
+          userId: targetUid,
+          displayName: params.target.displayName.trim() || 'Friend',
+          avatarId: params.target.avatarId || 'melon_classic'
+        },
+        text: `🎮 Invited you to play ${params.gameTitle} (Room ${serverCode})! Tap Accept on your invite notification to join.`,
+        clientMessageId: createChatMessageId()
+      }).catch(() => {});
+    }
+
+    return {
+      ok: true,
+      roomCode: serverCode,
+      senderUid: activeUid,
+      createdNewRoom: !reusedServerRoom,
+      inviteId: serverInv.inviteId,
+      transport: 'server',
+      message: `Invited ${params.target.displayName} to ${params.gameTitle} (Room ${serverCode}).`
+    };
+  };
 
   try {
     activeUid = await verifyLiveFirebaseInviteAuth(params.gameKind);
@@ -169,90 +288,106 @@ export async function sendGameInviteWithRoom(params: {
       };
     }
 
-    stage = 'room';
     const candidateCode =
       params.gameKind === 'chess'
         ? sanitizeRoomCode(params.existingRoomCode)
         : sanitizeArcadeRoomCode(params.existingRoomCode);
-
-    if (candidateCode.length >= 4) {
-      try {
-        const coll = params.gameKind === 'chess' ? 'chessRooms' : 'arcadeRooms';
-        const snap = await getDoc(doc(db, coll, candidateCode));
-        if (snap.exists() && isRoomJoinableForInvite(snap.data() as Record<string, unknown>, params.gameKind, params.gameType)) {
-          roomCode = candidateCode;
-        }
-      } catch {
-        // Fallback cleanly to allocating a fresh room below
-      }
-    }
-
     const safeName = params.sender.displayName.trim().slice(0, 24) || 'Player';
     const safePlayerId = String(params.sender.playerId || activeUid).trim().slice(0, 64) || activeUid;
 
-    if (!roomCode) {
-      if (params.gameKind === 'chess') {
-        const created = await createFirestoreChessRoom({
-          playerId: safePlayerId,
-          playerName: safeName,
-          preferredColor: params.preferredChessSide || 'w',
-          timeControlId: params.chessTimeControlId || 'none',
-          teamMode: params.teamMode || '1v1'
-        });
-        roomCode = created.code;
-        activeUid = created.uid || activeUid;
-      } else {
-        const created = await createFirestoreArcadeRoom({
-          gameType: params.gameType as ArcadeGameType,
-          playerId: safePlayerId,
-          playerName: safeName,
-          preferredSeat: params.preferredArcadeSeat || 'p1',
-          teamMode: params.teamMode || '1v1'
-        });
-        roomCode = created.code;
-        activeUid = created.uid || activeUid;
+    if (params.preferServerTransport || isFirestoreQuotaCooldownActive()) {
+      return await trySendViaServerRelay(candidateCode, safePlayerId, safeName);
+    }
+
+    try {
+      stage.current = 'room';
+      if (candidateCode.length >= 4) {
+        try {
+          const coll = params.gameKind === 'chess' ? 'chessRooms' : 'arcadeRooms';
+          const snap = await getDoc(doc(db, coll, candidateCode));
+          if (snap.exists() && isRoomJoinableForInvite(snap.data() as Record<string, unknown>, params.gameKind, params.gameType)) {
+            roomCode = candidateCode;
+          }
+        } catch (probeErr) {
+          if (isFirestoreQuotaError(probeErr)) {
+            markFirestoreQuotaCooldown();
+            throw probeErr;
+          }
+          // Fallback cleanly to allocating a fresh room below
+        }
       }
-      createdNewRoom = true;
+
+      if (!roomCode) {
+        if (params.gameKind === 'chess') {
+          const created = await createFirestoreChessRoom({
+            playerId: safePlayerId,
+            playerName: safeName,
+            preferredColor: params.preferredChessSide || 'w',
+            timeControlId: params.chessTimeControlId || 'none',
+            teamMode: params.teamMode || '1v1'
+          });
+          roomCode = created.code;
+          activeUid = created.uid || activeUid;
+        } else {
+          const created = await createFirestoreArcadeRoom({
+            gameType: params.gameType as ArcadeGameType,
+            playerId: safePlayerId,
+            playerName: safeName,
+            preferredSeat: params.preferredArcadeSeat || 'p1',
+            teamMode: params.teamMode || '1v1'
+          });
+          roomCode = created.code;
+          activeUid = created.uid || activeUid;
+        }
+        createdNewRoom = true;
+      }
+
+      stage.current = 'invite';
+      const inviteId = await sendGameInvite({
+        fromUid: activeUid,
+        fromName: params.sender.displayName.trim() || 'Player',
+        fromAvatarId: params.sender.avatarId || 'melon_classic',
+        toUid: targetUid,
+        toName: params.target.displayName.trim() || 'Friend',
+        gameKind: params.gameKind,
+        gameType: params.gameType,
+        gameTitle: params.gameTitle,
+        roomCode
+      });
+
+      if (params.alsoSendDirectChatNotice && !isFirestoreQuotaCooldownActive()) {
+        void sendDirectMessage({
+          myProfile: {
+            userId: activeUid,
+            displayName: params.sender.displayName.trim() || 'Player',
+            avatarId: params.sender.avatarId || 'melon_classic'
+          },
+          targetProfile: {
+            userId: targetUid,
+            displayName: params.target.displayName.trim() || 'Friend',
+            avatarId: params.target.avatarId || 'melon_classic'
+          },
+          text: `🎮 Invited you to play ${params.gameTitle} (Room ${roomCode})! Tap Accept on your invite notification to join.`,
+          clientMessageId: createChatMessageId()
+        }).catch(() => {});
+      }
+
+      return {
+        ok: true,
+        roomCode,
+        senderUid: activeUid,
+        createdNewRoom,
+        inviteId,
+        transport: 'firestore',
+        message: `Invited ${params.target.displayName} to ${params.gameTitle} (Room ${roomCode}).`
+      };
+    } catch (innerErr) {
+      if (isFirestoreQuotaError(innerErr) || isFirestoreQuotaCooldownActive()) {
+        markFirestoreQuotaCooldown();
+        return await trySendViaServerRelay(candidateCode, safePlayerId, safeName, innerErr);
+      }
+      throw innerErr;
     }
-
-    stage = 'invite';
-    const inviteId = await sendGameInvite({
-      fromUid: activeUid,
-      fromName: params.sender.displayName.trim() || 'Player',
-      fromAvatarId: params.sender.avatarId || 'melon_classic',
-      toUid: targetUid,
-      toName: params.target.displayName.trim() || 'Friend',
-      gameKind: params.gameKind,
-      gameType: params.gameType,
-      gameTitle: params.gameTitle,
-      roomCode
-    });
-
-    if (params.alsoSendDirectChatNotice) {
-      void sendDirectMessage({
-        myProfile: {
-          userId: activeUid,
-          displayName: params.sender.displayName.trim() || 'Player',
-          avatarId: params.sender.avatarId || 'melon_classic'
-        },
-        targetProfile: {
-          userId: targetUid,
-          displayName: params.target.displayName.trim() || 'Friend',
-          avatarId: params.target.avatarId || 'melon_classic'
-        },
-        text: `🎮 Invited you to play ${params.gameTitle} (Room ${roomCode})! Tap Accept on your invite notification to join.`,
-        clientMessageId: createChatMessageId()
-      }).catch(() => {});
-    }
-
-    return {
-      ok: true,
-      roomCode,
-      senderUid: activeUid,
-      createdNewRoom,
-      inviteId,
-      message: `Invited ${params.target.displayName} to ${params.gameTitle} (Room ${roomCode}).`
-    };
   } catch (err) {
     const authNeeded =
       err instanceof ChessAuthRequiredError ||
@@ -262,9 +397,9 @@ export async function sendGameInviteWithRoom(params: {
 
     const friendly = formatFriendlyFirestoreError(
       err,
-      stage === 'auth'
+      stage.current === 'auth'
         ? 'Sign in with Google once to create a room and invite friends.'
-        : stage === 'room'
+        : stage.current === 'room'
         ? 'Could not create game room right now. Please retry.'
         : 'Could not send invite notification. Share room code directly or retry.'
     );
@@ -276,7 +411,7 @@ export async function sendGameInviteWithRoom(params: {
       createdNewRoom,
       authRequired: authNeeded,
       message:
-        createdNewRoom && roomCode && stage === 'invite'
+        createdNewRoom && roomCode && stage.current === 'invite'
           ? `Room ${roomCode} is open, but invite could not be delivered to ${params.target.displayName}. ${friendly}`
           : friendly
     };
@@ -307,68 +442,135 @@ export async function sendGroupGameInvite(params: {
     const safePlayerId =
       String(params.sender.playerId || activeUid).trim().slice(0, 64) || activeUid;
 
-    if (params.gameKind === 'chess') {
-      const created = await createFirestoreChessRoom({
-        playerId: safePlayerId,
-        playerName: safeName,
-        preferredColor: 'w' as PieceColor,
-        timeControlId: 'none',
-        teamMode: resolvedTeamMode
-      });
-      roomCode = created.code;
-      activeUid = created.uid || activeUid;
-    } else {
-      const created = await createFirestoreArcadeRoom({
-        gameType: params.gameType as ArcadeGameType,
-        playerId: safePlayerId,
-        playerName: safeName,
-        preferredSeat: 'p1',
-        teamMode: resolvedTeamMode
-      });
-      roomCode = created.code;
-      activeUid = created.uid || activeUid;
-    }
+    const sendGroupViaServerRelay = async (reasonErr?: unknown): Promise<CoordinatedInviteResult> => {
+      const supported = await checkSameOriginServerSupported(false);
+      if (!supported) {
+        if (reasonErr) throw reasonErr;
+        throw new Error('Daily cloud database quota reached — same-origin server relay is unavailable on this host.');
+      }
 
-    // Post embedded room card message directly in the group chat (all members see it)
-    await sendGroupMessage({
-      groupId: params.groupId,
-      myProfile: {
-        userId: activeUid,
-        displayName: params.sender.displayName.trim() || 'Player',
-        avatarId: params.sender.avatarId || 'melon_classic'
-      },
-      memberUids: params.memberUids,
-      text: `🎮 Started ${params.gameTitle} (${resolvedTeamMode.toUpperCase()}) · Room ${roomCode} — tap Join Room to play!`,
-      inviteGameKind: params.gameKind,
-      inviteGameType: params.gameType,
-      inviteGameTitle: params.gameTitle,
-      inviteRoomCode: roomCode
-    });
+      if (params.gameKind === 'chess') {
+        const created = await createServerChessRoom({
+          playerId: safePlayerId,
+          playerName: safeName,
+          preferredColor: 'w',
+          timeControlId: 'none',
+          teamMode: resolvedTeamMode
+        });
+        roomCode = created.code;
+        activeUid = created.uid || activeUid;
+      } else {
+        const created = await createServerArcadeRoom({
+          gameType: params.gameType as ArcadeGameType,
+          playerId: safePlayerId,
+          playerName: safeName,
+          preferredSeat: 'p1',
+          teamMode: resolvedTeamMode
+        });
+        roomCode = created.code;
+        activeUid = created.uid || activeUid;
+      }
 
-    // Also push individual gameInvite toasts to up to 3 active members (non-blocking per target)
-    await Promise.allSettled(
-      validRecipients.slice(0, 3).map((rec) =>
-        sendGameInvite({
-          fromUid: activeUid,
+      if (validRecipients.length > 0) {
+        await sendServerGroupGameInvites({
           fromName: params.sender.displayName.trim() || 'Player',
           fromAvatarId: params.sender.avatarId || 'melon_classic',
-          toUid: rec.uid,
-          toName: rec.displayName || 'Friend',
+          targets: validRecipients.slice(0, 10).map((rec) => ({
+            uid: rec.uid,
+            displayName: rec.displayName || 'Friend'
+          })),
           gameKind: params.gameKind,
           gameType: params.gameType,
           gameTitle: params.gameTitle,
           roomCode
-        })
-      )
-    );
+        });
+      }
 
-    return {
-      ok: true,
-      roomCode,
-      senderUid: activeUid,
-      createdNewRoom: true,
-      message: `Shared ${params.gameTitle} (Room ${roomCode}) with group!`
+      return {
+        ok: true,
+        roomCode,
+        senderUid: activeUid,
+        createdNewRoom: true,
+        transport: 'server',
+        message: `Shared ${params.gameTitle} (Room ${roomCode}) with group!`
+      };
     };
+
+    if (isFirestoreQuotaCooldownActive()) {
+      return await sendGroupViaServerRelay();
+    }
+
+    try {
+      if (params.gameKind === 'chess') {
+        const created = await createFirestoreChessRoom({
+          playerId: safePlayerId,
+          playerName: safeName,
+          preferredColor: 'w' as PieceColor,
+          timeControlId: 'none',
+          teamMode: resolvedTeamMode
+        });
+        roomCode = created.code;
+        activeUid = created.uid || activeUid;
+      } else {
+        const created = await createFirestoreArcadeRoom({
+          gameType: params.gameType as ArcadeGameType,
+          playerId: safePlayerId,
+          playerName: safeName,
+          preferredSeat: 'p1',
+          teamMode: resolvedTeamMode
+        });
+        roomCode = created.code;
+        activeUid = created.uid || activeUid;
+      }
+
+      // Post embedded room card message directly in the group chat (all members see it)
+      await sendGroupMessage({
+        groupId: params.groupId,
+        myProfile: {
+          userId: activeUid,
+          displayName: params.sender.displayName.trim() || 'Player',
+          avatarId: params.sender.avatarId || 'melon_classic'
+        },
+        memberUids: params.memberUids,
+        text: `🎮 Started ${params.gameTitle} (${resolvedTeamMode.toUpperCase()}) · Room ${roomCode} — tap Join Room to play!`,
+        inviteGameKind: params.gameKind,
+        inviteGameType: params.gameType,
+        inviteGameTitle: params.gameTitle,
+        inviteRoomCode: roomCode
+      });
+
+      // Also push individual gameInvite toasts to up to 3 active members (non-blocking per target)
+      await Promise.allSettled(
+        validRecipients.slice(0, 3).map((rec) =>
+          sendGameInvite({
+            fromUid: activeUid,
+            fromName: params.sender.displayName.trim() || 'Player',
+            fromAvatarId: params.sender.avatarId || 'melon_classic',
+            toUid: rec.uid,
+            toName: rec.displayName || 'Friend',
+            gameKind: params.gameKind,
+            gameType: params.gameType,
+            gameTitle: params.gameTitle,
+            roomCode
+          })
+        )
+      );
+
+      return {
+        ok: true,
+        roomCode,
+        senderUid: activeUid,
+        createdNewRoom: true,
+        transport: 'firestore',
+        message: `Shared ${params.gameTitle} (Room ${roomCode}) with group!`
+      };
+    } catch (innerErr) {
+      if (isFirestoreQuotaError(innerErr) || isFirestoreQuotaCooldownActive()) {
+        markFirestoreQuotaCooldown();
+        return await sendGroupViaServerRelay(innerErr);
+      }
+      throw innerErr;
+    }
   } catch (err) {
     const authNeeded =
       err instanceof ChessAuthRequiredError ||

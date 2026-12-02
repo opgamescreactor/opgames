@@ -41,11 +41,24 @@ import { ThemeConfig } from '../services/themeStore';
 import { useAuth } from '../context/AuthContext';
 import { useNotifications } from '../context/NotificationContext';
 import { useCall } from '../context/CallContext';
-import { auth, formatFriendlyFirestoreError, isFirestorePermissionError } from '../services/firebase';
+import {
+  auth,
+  formatFriendlyFirestoreError,
+  isFirestorePermissionError,
+  isFirestoreQuotaCooldownActive,
+  isFirestoreQuotaError,
+  markFirestoreQuotaCooldown
+} from '../services/firebase';
 import { AVATAR_PRESETS } from '../services/cloudSaveService';
 import { isProfileOnlineNow } from '../services/chatService';
 import { isValidInviteTargetUid } from '../services/inviteService';
 import { sendGameInviteWithRoom } from '../services/inviteCoordinator';
+import {
+  canUseSameOriginServer,
+  checkSameOriginServerSupported,
+  checkServerChessRoomExists,
+  getCurrentFirebaseIdToken
+} from '../services/serverRelay';
 import {
   SettledEloResult,
   buildMatchId,
@@ -303,14 +316,12 @@ const EMPTY_REVIEW: GameReviewState = {
 type OnlineTransport = 'ws' | 'firestore';
 
 function shouldPreferLocalWs(): boolean {
-  if (typeof window === 'undefined') return false;
-  if (auth.currentUser) return false;
-  const hostname = window.location.hostname;
-  return hostname === 'localhost' || hostname === '127.0.0.1';
+  if (!canUseSameOriginServer()) return false;
+  return !auth.currentUser || isFirestoreQuotaCooldownActive();
 }
 
-function getLocalChessWsUrl(): string {
-  if (typeof window === 'undefined' || !shouldPreferLocalWs()) return '';
+function getChessWsUrl(): string {
+  if (!canUseSameOriginServer()) return '';
   const host = window.location.host;
   if (!host) return '';
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -1077,124 +1088,32 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
     [closeFirestoreRoom, playerId, applyOnlineRoomSync]
   );
 
-  const createOnlineViaFirestore = useCallback(async () => {
-    const opSeq = ++roomOpSeqRef.current;
-    setOnlineError(null);
-    setOnlineAuthNeeded(false);
-    pendingOnlineMoveRef.current = null;
-    closeWebSocket();
-    closeFirestoreRoom();
-    setWsStatus('connecting');
-    activeTransportRef.current = 'firestore';
-
-    try {
-      const { code, uid } = await createFirestoreChessRoom({
-        playerId,
-        playerName: playerName.trim() || 'Player',
-        preferredColor: sidePref,
-        timeControlId
-      });
-      if (roomOpSeqRef.current !== opSeq) return;
-      pendingAuthActionRef.current = null;
-      forcePopupOnRetryRef.current = false;
-      startFirestoreRoomSubscription(code, uid);
-    } catch (err) {
-      if (roomOpSeqRef.current !== opSeq) return;
-      setWsStatus('disconnected');
-      if (err instanceof ChessAuthRequiredError) {
-        pendingAuthActionRef.current = { kind: 'create' };
-        setOnlineAuthNeeded(true);
-        setOnlineError(err.message);
-      } else {
-        if (isFirestorePermissionError(err)) {
-          pendingAuthActionRef.current = { kind: 'create' };
-          setOnlineAuthNeeded(true);
-        }
-        setOnlineError(
-          formatFriendlyFirestoreError(err, 'Failed to create online room.')
-        );
-      }
-    }
-  }, [
-    playerId,
-    playerName,
-    sidePref,
-    timeControlId,
-    closeWebSocket,
-    closeFirestoreRoom,
-    startFirestoreRoomSubscription
-  ]);
-
-  const joinOnlineViaFirestore = useCallback(
-    async (cleanCode: string) => {
-      const opSeq = ++roomOpSeqRef.current;
-      setOnlineError(null);
-      setOnlineAuthNeeded(false);
-      pendingOnlineMoveRef.current = null;
-      closeWebSocket();
-      closeFirestoreRoom();
-      setWsStatus('connecting');
-      activeTransportRef.current = 'firestore';
-
-      try {
-        const { code, uid, payload } = await joinFirestoreChessRoom({
-          code: cleanCode,
-          playerId,
-          playerName: playerName.trim() || 'Player'
-        });
-        if (roomOpSeqRef.current !== opSeq) return;
-        pendingAuthActionRef.current = null;
-        forcePopupOnRetryRef.current = false;
-        applyOnlineRoomSync(payload);
-        startFirestoreRoomSubscription(code, uid);
-      } catch (err) {
-        if (roomOpSeqRef.current !== opSeq) return;
-        setWsStatus('disconnected');
-        if (err instanceof ChessAuthRequiredError) {
-          pendingAuthActionRef.current = { kind: 'join', code: cleanCode };
-          setOnlineAuthNeeded(true);
-          setOnlineError(err.message);
-        } else {
-          if (isFirestorePermissionError(err)) {
-            pendingAuthActionRef.current = { kind: 'join', code: cleanCode };
-            setOnlineAuthNeeded(true);
-          }
-          setTrackedChessRoom(null);
-          setOnlineError(
-            formatFriendlyFirestoreError(err, `Could not join room "${cleanCode}".`)
-          );
-        }
-      }
-    },
-    [
-      playerId,
-      playerName,
-      closeWebSocket,
-      closeFirestoreRoom,
-      applyOnlineRoomSync,
-      startFirestoreRoomSubscription,
-      setTrackedChessRoom
-    ]
-  );
-
   const connectAndSendWs = useCallback(
     (payload?: Record<string, unknown>, onUnavailable?: () => void) => {
-      const url = getLocalChessWsUrl();
+      const url = getChessWsUrl();
       if (!url) {
         onUnavailable?.();
         return;
       }
       activeTransportRef.current = 'ws';
 
-      const sendPayload = (ws: WebSocket) => {
-        if (payload && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify(payload));
-        }
+      const sendPayload = (ws: WebSocket, rawPayload?: Record<string, unknown>) => {
+        if (!rawPayload || ws.readyState !== WebSocket.OPEN) return;
+        const sendWithAuth = async () => {
+          const authToken = auth.currentUser
+            ? await getCurrentFirebaseIdToken(false).catch(() => null)
+            : null;
+          if (ws.readyState !== WebSocket.OPEN) return;
+          ws.send(
+            JSON.stringify(authToken ? { ...rawPayload, authToken } : rawPayload)
+          );
+        };
+        void sendWithAuth();
       };
 
       const existing = wsRef.current;
       if (existing && existing.readyState === WebSocket.OPEN) {
-        sendPayload(existing);
+        sendPayload(existing, payload);
         return;
       }
 
@@ -1203,13 +1122,14 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
           const prevOnOpen = existing.onopen;
           existing.onopen = (ev) => {
             prevOnOpen?.call(existing, ev);
-            sendPayload(existing);
+            sendPayload(existing, payload);
           };
         }
         return;
       }
 
       setOnlineError(null);
+      setOnlineAuthNeeded(false);
       setWsStatus('connecting');
 
       const ws = new WebSocket(url);
@@ -1219,16 +1139,14 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
         setWsStatus('connected');
         setOnlineError(null);
         if (payload) {
-          sendPayload(ws);
+          sendPayload(ws, payload);
         } else if (lastOnlineRoomRef.current) {
-          ws.send(
-            JSON.stringify({
-              type: 'room:join',
-              code: lastOnlineRoomRef.current,
-              playerId,
-              playerName: playerName.trim() || 'Player'
-            })
-          );
+          sendPayload(ws, {
+            type: 'room:join',
+            code: lastOnlineRoomRef.current,
+            playerId,
+            playerName: playerName.trim() || 'Player'
+          });
         }
       };
 
@@ -1282,6 +1200,173 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
     [playerId, playerName, applyOnlineRoomSync, closeWebSocket]
   );
 
+  const createOnlineViaFirestore = useCallback(async () => {
+    const opSeq = ++roomOpSeqRef.current;
+    setOnlineError(null);
+    setOnlineAuthNeeded(false);
+    pendingOnlineMoveRef.current = null;
+    closeWebSocket();
+    closeFirestoreRoom();
+    setWsStatus('connecting');
+    activeTransportRef.current = 'firestore';
+
+    try {
+      const { code, uid } = await createFirestoreChessRoom({
+        playerId,
+        playerName: playerName.trim() || 'Player',
+        preferredColor: sidePref,
+        timeControlId
+      });
+      if (roomOpSeqRef.current !== opSeq) return;
+      pendingAuthActionRef.current = null;
+      forcePopupOnRetryRef.current = false;
+      startFirestoreRoomSubscription(code, uid);
+    } catch (err) {
+      if (roomOpSeqRef.current !== opSeq) return;
+      if (isFirestoreQuotaError(err) || isFirestoreQuotaCooldownActive()) {
+        markFirestoreQuotaCooldown();
+        const supported = await checkSameOriginServerSupported(false);
+        if (supported && roomOpSeqRef.current === opSeq) {
+          connectAndSendWs({
+            type: 'room:create',
+            playerId,
+            playerName: playerName.trim() || 'Player',
+            preferredColor: sidePref,
+            timeControlId
+          });
+          return;
+        }
+      }
+      setWsStatus('disconnected');
+      if (err instanceof ChessAuthRequiredError) {
+        pendingAuthActionRef.current = { kind: 'create' };
+        setOnlineAuthNeeded(true);
+        setOnlineError(err.message);
+      } else {
+        if (isFirestorePermissionError(err)) {
+          pendingAuthActionRef.current = { kind: 'create' };
+          setOnlineAuthNeeded(true);
+        }
+        setOnlineError(
+          formatFriendlyFirestoreError(err, 'Failed to create online room.')
+        );
+      }
+    }
+  }, [
+    playerId,
+    playerName,
+    sidePref,
+    timeControlId,
+    closeWebSocket,
+    closeFirestoreRoom,
+    startFirestoreRoomSubscription,
+    connectAndSendWs
+  ]);
+
+  const joinOnlineViaFirestore = useCallback(
+    async (cleanCode: string) => {
+      const opSeq = ++roomOpSeqRef.current;
+      setOnlineError(null);
+      setOnlineAuthNeeded(false);
+      pendingOnlineMoveRef.current = null;
+      closeWebSocket();
+      closeFirestoreRoom();
+      setWsStatus('connecting');
+      activeTransportRef.current = 'firestore';
+
+      try {
+        const { code, uid, payload } = await joinFirestoreChessRoom({
+          code: cleanCode,
+          playerId,
+          playerName: playerName.trim() || 'Player'
+        });
+        if (roomOpSeqRef.current !== opSeq) return;
+        pendingAuthActionRef.current = null;
+        forcePopupOnRetryRef.current = false;
+        applyOnlineRoomSync(payload);
+        startFirestoreRoomSubscription(code, uid);
+      } catch (err) {
+        if (roomOpSeqRef.current !== opSeq) return;
+        if (isFirestoreQuotaError(err) || isFirestoreQuotaCooldownActive()) {
+          markFirestoreQuotaCooldown();
+          const supported = await checkSameOriginServerSupported(false);
+          if (supported && roomOpSeqRef.current === opSeq) {
+            connectAndSendWs({
+              type: 'room:join',
+              code: cleanCode,
+              playerId,
+              playerName: playerName.trim() || 'Player'
+            });
+            return;
+          }
+        }
+        setWsStatus('disconnected');
+        if (err instanceof ChessAuthRequiredError) {
+          pendingAuthActionRef.current = { kind: 'join', code: cleanCode };
+          setOnlineAuthNeeded(true);
+          setOnlineError(err.message);
+        } else {
+          if (isFirestorePermissionError(err)) {
+            pendingAuthActionRef.current = { kind: 'join', code: cleanCode };
+            setOnlineAuthNeeded(true);
+          }
+          setTrackedChessRoom(null);
+          setOnlineError(
+            formatFriendlyFirestoreError(err, `Could not join room "${cleanCode}".`)
+          );
+        }
+      }
+    },
+    [
+      playerId,
+      playerName,
+      closeWebSocket,
+      closeFirestoreRoom,
+      applyOnlineRoomSync,
+      startFirestoreRoomSubscription,
+      setTrackedChessRoom,
+      connectAndSendWs
+    ]
+  );
+
+  const joinOnlineAuto = useCallback(
+    async (cleanCode: string) => {
+      if (!cleanCode) return;
+      if (canUseSameOriginServer()) {
+        if (shouldPreferLocalWs()) {
+          const supported = await checkSameOriginServerSupported(false);
+          if (supported) {
+            connectAndSendWs(
+              {
+                type: 'room:join',
+                code: cleanCode,
+                playerId,
+                playerName: playerName.trim() || 'Player'
+              },
+              () => {
+                void joinOnlineViaFirestore(cleanCode);
+              }
+            );
+            return;
+          }
+        } else {
+          const serverProbe = await checkServerChessRoomExists(cleanCode);
+          if (serverProbe.exists) {
+            connectAndSendWs({
+              type: 'room:join',
+              code: cleanCode,
+              playerId,
+              playerName: playerName.trim() || 'Player'
+            });
+            return;
+          }
+        }
+      }
+      await joinOnlineViaFirestore(cleanCode);
+    },
+    [playerId, playerName, connectAndSendWs, joinOnlineViaFirestore]
+  );
+
   // Heartbeat keep-alive while local WebSocket is open
   useEffect(() => {
     if (mode !== 'online' || activeTransportRef.current !== 'ws') return;
@@ -1311,28 +1396,14 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
         if (cleanCode) {
           setMode('online');
           setJoinCodeInput(cleanCode);
-          if (shouldPreferLocalWs()) {
-            connectAndSendWs(
-              {
-                type: 'room:join',
-                code: cleanCode,
-                playerId,
-                playerName: playerName.trim() || 'Player'
-              },
-              () => {
-                void joinOnlineViaFirestore(cleanCode);
-              }
-            );
-          } else {
-            void joinOnlineViaFirestore(cleanCode);
-          }
+          void joinOnlineAuto(cleanCode);
           return;
         }
       }
       if (!pendingChessJoinCode && trackedChessRoom?.code && !onlineRoomCode) {
         setMode('online');
         setJoinCodeInput(trackedChessRoom.code);
-        void joinOnlineViaFirestore(trackedChessRoom.code);
+        void joinOnlineAuto(trackedChessRoom.code);
       }
     } catch {}
     // Run once on initial mount
@@ -1348,8 +1419,8 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
     setTrackedChessRoom(null);
     setMode('online');
     setJoinCodeInput(cleanCode);
-    void joinOnlineViaFirestore(cleanCode);
-  }, [pendingChessJoinCode, clearPendingChessJoinCode, setTrackedChessRoom, joinOnlineViaFirestore]);
+    void joinOnlineAuto(cleanCode);
+  }, [pendingChessJoinCode, clearPendingChessJoinCode, setTrackedChessRoom, joinOnlineAuto]);
 
   // Keep global background turn watcher synced for Firestore chess rooms
   useEffect(() => {
@@ -1392,7 +1463,7 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
       if (pending?.kind === 'create') {
         await createOnlineViaFirestore();
       } else if (pending?.kind === 'join') {
-        await joinOnlineViaFirestore(pending.code);
+        await joinOnlineAuto(pending.code);
       } else if (pending?.kind === 'invite') {
         await handleInviteFriendToChess(pending.target);
       } else {
@@ -1410,18 +1481,24 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
 
   const handleCreateRoom = () => {
     if (shouldPreferLocalWs()) {
-      connectAndSendWs(
-        {
-          type: 'room:create',
-          playerId,
-          playerName: playerName.trim() || 'Player',
-          preferredColor: sidePref,
-          timeControlId
-        },
-        () => {
+      void checkSameOriginServerSupported(false).then((supported) => {
+        if (supported) {
+          connectAndSendWs(
+            {
+              type: 'room:create',
+              playerId,
+              playerName: playerName.trim() || 'Player',
+              preferredColor: sidePref,
+              timeControlId
+            },
+            () => {
+              void createOnlineViaFirestore();
+            }
+          );
+        } else {
           void createOnlineViaFirestore();
         }
-      );
+      });
     } else {
       void createOnlineViaFirestore();
     }
@@ -1433,21 +1510,7 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
       setOnlineError('Enter a room code to join.');
       return;
     }
-    if (shouldPreferLocalWs()) {
-      connectAndSendWs(
-        {
-          type: 'room:join',
-          code: cleanCode,
-          playerId,
-          playerName: playerName.trim() || 'Player'
-        },
-        () => {
-          void joinOnlineViaFirestore(cleanCode);
-        }
-      );
-    } else {
-      void joinOnlineViaFirestore(cleanCode);
-    }
+    void joinOnlineAuto(cleanCode);
   };
 
   const handleLeaveRoom = () => {
@@ -1627,7 +1690,11 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
     setOnlineAuthNeeded(false);
     suppressSyncErrorClearRef.current = false;
     setInvitingFriendUid(target.uid);
-    const hadRoom = Boolean(onlineRoomCode && activeTransportRef.current === 'firestore');
+    const hadRoom = Boolean(
+      onlineRoomCode &&
+        (activeTransportRef.current === 'firestore' || activeTransportRef.current === 'ws')
+    );
+    const preferServerTransport = hadRoom && activeTransportRef.current === 'ws';
     try {
       if (!hadRoom) {
         closeWebSocket();
@@ -1650,6 +1717,7 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
           avatarId: target.avatarId
         },
         existingRoomCode: hadRoom ? onlineRoomCode : null,
+        preferServerTransport,
         preferredChessSide: sidePref,
         chessTimeControlId: timeControlId
       });
@@ -1658,7 +1726,16 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
         if (!result.ok) {
           suppressSyncErrorClearRef.current = true;
         }
-        startFirestoreRoomSubscription(result.roomCode, result.senderUid);
+        if (result.transport === 'server') {
+          connectAndSendWs({
+            type: 'room:join',
+            code: result.roomCode,
+            playerId,
+            playerName: playerName.trim() || profile?.displayName || user?.displayName || 'Player'
+          });
+        } else {
+          startFirestoreRoomSubscription(result.roomCode, result.senderUid);
+        }
       } else if (!result.ok && !hadRoom) {
         setWsStatus('disconnected');
       }
@@ -2516,16 +2593,8 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
       const tc = getTimeControlById(timeControlId);
       setWhiteTimeMs(tc.baseMs);
       setBlackTimeMs(tc.baseMs);
-      if (shouldPreferLocalWs()) {
-        connectAndSendWs(undefined, () => {
-          activeTransportRef.current = 'firestore';
-          setWsStatus('disconnected');
-          setOnlineError(null);
-        });
-      } else {
-        activeTransportRef.current = 'firestore';
-        setWsStatus('disconnected');
-      }
+      activeTransportRef.current = shouldPreferLocalWs() ? 'ws' : 'firestore';
+      setWsStatus('disconnected');
     } else {
       startNewGame(nextMode, sidePref, selectedBot, timeControlId);
     }

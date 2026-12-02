@@ -39,11 +39,24 @@ import { ThemeConfig } from '../services/themeStore';
 import { useAuth } from '../context/AuthContext';
 import { useNotifications } from '../context/NotificationContext';
 import { useCall } from '../context/CallContext';
-import { auth, formatFriendlyFirestoreError, isFirestorePermissionError } from '../services/firebase';
+import {
+  auth,
+  formatFriendlyFirestoreError,
+  isFirestorePermissionError,
+  isFirestoreQuotaCooldownActive,
+  isFirestoreQuotaError,
+  markFirestoreQuotaCooldown
+} from '../services/firebase';
 import { AVATAR_PRESETS } from '../services/cloudSaveService';
 import { isProfileOnlineNow } from '../services/chatService';
 import { isValidInviteTargetUid } from '../services/inviteService';
 import { sendGameInviteWithRoom } from '../services/inviteCoordinator';
+import {
+  canUseSameOriginServer,
+  checkSameOriginServerSupported,
+  checkServerArcadeRoomExists,
+  getCurrentFirebaseIdToken
+} from '../services/serverRelay';
 import {
   SettledEloResult,
   buildMatchId,
@@ -136,15 +149,17 @@ const DIFFICULTY_LABELS: Record<ArcadeBotDifficulty, string> = {
   expert: 'GM'
 };
 
-function getLocalArcadeWsUrl(): string | null {
-  if (typeof window === 'undefined') return null;
-  if (auth.currentUser) return null;
-  const host = window.location.hostname;
-  if (host === 'localhost' || host === '127.0.0.1') {
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    return `${proto}//${window.location.host}/ws/arcade`;
-  }
-  return null;
+function shouldPreferArcadeWs(): boolean {
+  if (!canUseSameOriginServer()) return false;
+  return !auth.currentUser || isFirestoreQuotaCooldownActive();
+}
+
+function getArcadeWsUrl(): string | null {
+  if (!canUseSameOriginServer()) return null;
+  const host = window.location.host;
+  if (!host) return null;
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${host}/ws/arcade`;
 }
 
 function getOrCreateArcadePlayerId(): string {
@@ -489,107 +504,32 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
     [closeFirestore, playerId, applyOnlineSync]
   );
 
-  const createViaFirestore = useCallback(
-    async (targetGame: ArcadeGameType) => {
-      const opSeq = ++roomOpSeqRef.current;
-      setOnlineError(null);
-      setOnlineAuthNeeded(false);
-      pendingMoveRef.current = null;
-      closeWs();
-      closeFirestore();
-      setConnStatus('connecting');
-      activeTransportRef.current = 'firestore';
-
-      try {
-        const { code, uid } = await createFirestoreArcadeRoom({
-          gameType: targetGame,
-          playerId,
-          playerName: playerName.trim() || 'Player',
-          preferredSeat: seatPref
-        });
-        if (roomOpSeqRef.current !== opSeq) return;
-        pendingAuthActionRef.current = null;
-        forcePopupOnRetryRef.current = false;
-        startFirestoreSub(code, uid);
-      } catch (err) {
-        if (roomOpSeqRef.current !== opSeq) return;
-        setConnStatus('disconnected');
-        if (err instanceof ArcadeAuthRequiredError) {
-          pendingAuthActionRef.current = { kind: 'create' };
-          setOnlineAuthNeeded(true);
-          setOnlineError(err.message);
-        } else {
-          if (isFirestorePermissionError(err)) {
-            pendingAuthActionRef.current = { kind: 'create' };
-            setOnlineAuthNeeded(true);
-          }
-          setOnlineError(formatFriendlyFirestoreError(err, 'Failed to create room.'));
-        }
-      }
-    },
-    [playerId, playerName, seatPref, closeWs, closeFirestore, startFirestoreSub]
-  );
-
-  const joinViaFirestore = useCallback(
-    async (cleanCode: string) => {
-      const opSeq = ++roomOpSeqRef.current;
-      setOnlineError(null);
-      setOnlineAuthNeeded(false);
-      pendingMoveRef.current = null;
-      closeWs();
-      closeFirestore();
-      setConnStatus('connecting');
-      activeTransportRef.current = 'firestore';
-
-      try {
-        const { code, uid, payload } = await joinFirestoreArcadeRoom({
-          code: cleanCode,
-          playerId,
-          playerName: playerName.trim() || 'Player'
-        });
-        if (roomOpSeqRef.current !== opSeq) return;
-        pendingAuthActionRef.current = null;
-        forcePopupOnRetryRef.current = false;
-        applyOnlineSync(payload);
-        startFirestoreSub(code, uid);
-      } catch (err) {
-        if (roomOpSeqRef.current !== opSeq) return;
-        setConnStatus('disconnected');
-        if (err instanceof ArcadeAuthRequiredError) {
-          pendingAuthActionRef.current = { kind: 'join', code: cleanCode };
-          setOnlineAuthNeeded(true);
-          setOnlineError(err.message);
-        } else {
-          if (isFirestorePermissionError(err)) {
-            pendingAuthActionRef.current = { kind: 'join', code: cleanCode };
-            setOnlineAuthNeeded(true);
-          }
-          setTrackedArcadeRoom(null);
-          setOnlineError(formatFriendlyFirestoreError(err, `Could not join room "${cleanCode}".`));
-        }
-      }
-    },
-    [playerId, playerName, closeWs, closeFirestore, applyOnlineSync, startFirestoreSub, setTrackedArcadeRoom]
-  );
-
   const connectAndSendWs = useCallback(
     (payload?: Record<string, unknown>, onUnavailable?: () => void) => {
-      const url = getLocalArcadeWsUrl();
+      const url = getArcadeWsUrl();
       if (!url) {
         onUnavailable?.();
         return;
       }
       activeTransportRef.current = 'ws';
 
-      const sendPayload = (ws: WebSocket) => {
-        if (payload && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify(payload));
-        }
+      const sendPayload = (ws: WebSocket, rawPayload?: Record<string, unknown>) => {
+        if (!rawPayload || ws.readyState !== WebSocket.OPEN) return;
+        const sendWithAuth = async () => {
+          const authToken = auth.currentUser
+            ? await getCurrentFirebaseIdToken(false).catch(() => null)
+            : null;
+          if (ws.readyState !== WebSocket.OPEN) return;
+          ws.send(
+            JSON.stringify(authToken ? { ...rawPayload, authToken } : rawPayload)
+          );
+        };
+        void sendWithAuth();
       };
 
       const existing = wsRef.current;
       if (existing && existing.readyState === WebSocket.OPEN) {
-        sendPayload(existing);
+        sendPayload(existing, payload);
         return;
       }
 
@@ -598,13 +538,14 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
           const prevOnOpen = existing.onopen;
           existing.onopen = ev => {
             prevOnOpen?.call(existing, ev);
-            sendPayload(existing);
+            sendPayload(existing, payload);
           };
         }
         return;
       }
 
       setOnlineError(null);
+      setOnlineAuthNeeded(false);
       setConnStatus('connecting');
       const ws = new WebSocket(url);
       wsRef.current = ws;
@@ -612,7 +553,16 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
       ws.onopen = () => {
         setConnStatus('connected');
         setOnlineError(null);
-        if (payload) sendPayload(ws);
+        if (payload) {
+          sendPayload(ws, payload);
+        } else if (lastRoomRef.current) {
+          sendPayload(ws, {
+            type: 'room:join',
+            code: lastRoomRef.current,
+            playerId,
+            playerName: playerName.trim() || 'Player'
+          });
+        }
       };
 
       ws.onmessage = event => {
@@ -654,7 +604,155 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
         }
       };
     },
-    [applyOnlineSync, closeWs]
+    [playerId, playerName, applyOnlineSync, closeWs]
+  );
+
+  const createViaFirestore = useCallback(
+    async (targetGame: ArcadeGameType) => {
+      const opSeq = ++roomOpSeqRef.current;
+      setOnlineError(null);
+      setOnlineAuthNeeded(false);
+      pendingMoveRef.current = null;
+      closeWs();
+      closeFirestore();
+      setConnStatus('connecting');
+      activeTransportRef.current = 'firestore';
+
+      try {
+        const { code, uid } = await createFirestoreArcadeRoom({
+          gameType: targetGame,
+          playerId,
+          playerName: playerName.trim() || 'Player',
+          preferredSeat: seatPref
+        });
+        if (roomOpSeqRef.current !== opSeq) return;
+        pendingAuthActionRef.current = null;
+        forcePopupOnRetryRef.current = false;
+        startFirestoreSub(code, uid);
+      } catch (err) {
+        if (roomOpSeqRef.current !== opSeq) return;
+        if (isFirestoreQuotaError(err) || isFirestoreQuotaCooldownActive()) {
+          markFirestoreQuotaCooldown();
+          const supported = await checkSameOriginServerSupported(false);
+          if (supported && roomOpSeqRef.current === opSeq) {
+            connectAndSendWs({
+              type: 'room:create',
+              gameType: targetGame,
+              playerId,
+              playerName: playerName.trim() || 'Player',
+              preferredSeat: seatPref
+            });
+            return;
+          }
+        }
+        setConnStatus('disconnected');
+        if (err instanceof ArcadeAuthRequiredError) {
+          pendingAuthActionRef.current = { kind: 'create' };
+          setOnlineAuthNeeded(true);
+          setOnlineError(err.message);
+        } else {
+          if (isFirestorePermissionError(err)) {
+            pendingAuthActionRef.current = { kind: 'create' };
+            setOnlineAuthNeeded(true);
+          }
+          setOnlineError(formatFriendlyFirestoreError(err, 'Failed to create room.'));
+        }
+      }
+    },
+    [playerId, playerName, seatPref, closeWs, closeFirestore, startFirestoreSub, connectAndSendWs]
+  );
+
+  const joinViaFirestore = useCallback(
+    async (cleanCode: string) => {
+      const opSeq = ++roomOpSeqRef.current;
+      setOnlineError(null);
+      setOnlineAuthNeeded(false);
+      pendingMoveRef.current = null;
+      closeWs();
+      closeFirestore();
+      setConnStatus('connecting');
+      activeTransportRef.current = 'firestore';
+
+      try {
+        const { code, uid, payload } = await joinFirestoreArcadeRoom({
+          code: cleanCode,
+          playerId,
+          playerName: playerName.trim() || 'Player'
+        });
+        if (roomOpSeqRef.current !== opSeq) return;
+        pendingAuthActionRef.current = null;
+        forcePopupOnRetryRef.current = false;
+        applyOnlineSync(payload);
+        startFirestoreSub(code, uid);
+      } catch (err) {
+        if (roomOpSeqRef.current !== opSeq) return;
+        if (isFirestoreQuotaError(err) || isFirestoreQuotaCooldownActive()) {
+          markFirestoreQuotaCooldown();
+          const supported = await checkSameOriginServerSupported(false);
+          if (supported && roomOpSeqRef.current === opSeq) {
+            connectAndSendWs({
+              type: 'room:join',
+              code: cleanCode,
+              playerId,
+              playerName: playerName.trim() || 'Player'
+            });
+            return;
+          }
+        }
+        setConnStatus('disconnected');
+        if (err instanceof ArcadeAuthRequiredError) {
+          pendingAuthActionRef.current = { kind: 'join', code: cleanCode };
+          setOnlineAuthNeeded(true);
+          setOnlineError(err.message);
+        } else {
+          if (isFirestorePermissionError(err)) {
+            pendingAuthActionRef.current = { kind: 'join', code: cleanCode };
+            setOnlineAuthNeeded(true);
+          }
+          setTrackedArcadeRoom(null);
+          setOnlineError(formatFriendlyFirestoreError(err, `Could not join room "${cleanCode}".`));
+        }
+      }
+    },
+    [playerId, playerName, closeWs, closeFirestore, applyOnlineSync, startFirestoreSub, setTrackedArcadeRoom, connectAndSendWs]
+  );
+
+  const joinOnlineAuto = useCallback(
+    async (cleanCode: string) => {
+      if (cleanCode.length < 4) return;
+      if (canUseSameOriginServer()) {
+        if (shouldPreferArcadeWs()) {
+          const supported = await checkSameOriginServerSupported(false);
+          if (supported) {
+            connectAndSendWs(
+              {
+                type: 'room:join',
+                code: cleanCode,
+                playerId,
+                playerName: playerName.trim() || 'Player'
+              },
+              () => {
+                void joinViaFirestore(cleanCode);
+              }
+            );
+            return;
+          }
+        } else {
+          const serverProbe = await checkServerArcadeRoomExists(cleanCode);
+          if (serverProbe.exists) {
+            connectAndSendWs({
+              type: 'room:join',
+              code: cleanCode,
+              playerId,
+              playerName: playerName.trim() || 'Player'
+            });
+            return;
+          }
+        }
+      }
+      await joinViaFirestore(cleanCode);
+    },
+    [playerId, playerName, connectAndSendWs, joinViaFirestore]
   );
 
   // WS heartbeat
@@ -681,22 +779,27 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
       setMode('online');
       setViewStage('play');
       setOnlineError(null);
-      const wsUrl = getLocalArcadeWsUrl();
-      if (wsUrl) {
-        connectAndSendWs(
-          {
-            type: 'room:create',
-            gameType: gType,
-            playerId,
-            playerName: playerName.trim() || 'Player',
-            preferredSeat: seatPref
-          },
-          () => {
-            createViaFirestore(gType);
+      if (shouldPreferArcadeWs()) {
+        void checkSameOriginServerSupported(false).then(supported => {
+          if (supported) {
+            connectAndSendWs(
+              {
+                type: 'room:create',
+                gameType: gType,
+                playerId,
+                playerName: playerName.trim() || 'Player',
+                preferredSeat: seatPref
+              },
+              () => {
+                void createViaFirestore(gType);
+              }
+            );
+          } else {
+            void createViaFirestore(gType);
           }
-        );
+        });
       } else {
-        createViaFirestore(gType);
+        void createViaFirestore(gType);
       }
     },
     [selectedGame, playerId, playerName, seatPref, connectAndSendWs, createViaFirestore]
@@ -712,24 +815,9 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
       setMode('online');
       setViewStage('play');
       setOnlineError(null);
-      const wsUrl = getLocalArcadeWsUrl();
-      if (wsUrl) {
-        connectAndSendWs(
-          {
-            type: 'room:join',
-            code: clean,
-            playerId,
-            playerName: playerName.trim() || 'Player'
-          },
-          () => {
-            joinViaFirestore(clean);
-          }
-        );
-      } else {
-        joinViaFirestore(clean);
-      }
+      void joinOnlineAuto(clean);
     },
-    [joinCodeInput, playerId, playerName, connectAndSendWs, joinViaFirestore]
+    [joinCodeInput, joinOnlineAuto]
   );
 
   const handleLeaveRoom = useCallback(() => {
@@ -803,7 +891,7 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
         setViewStage('play');
         setJoinCodeInput(paramCode);
         setTimeout(() => {
-          handleJoinRoom(paramCode);
+          void joinOnlineAuto(paramCode);
         }, 80);
         return;
       }
@@ -812,10 +900,10 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
         setMode('online');
         setViewStage('play');
         setJoinCodeInput(trackedArcadeRoom.code);
-        void joinViaFirestore(trackedArcadeRoom.code);
+        void joinOnlineAuto(trackedArcadeRoom.code);
       }
     } catch {}
-  }, [handleJoinRoom, pendingArcadeJoinCode, trackedArcadeRoom, roomCode, joinViaFirestore]);
+  }, [pendingArcadeJoinCode, trackedArcadeRoom, roomCode, joinOnlineAuto]);
 
   // Auto-join when user clicks "Accept" on invite toast or "Jump to Match" on turn toast
   useEffect(() => {
@@ -828,8 +916,8 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
     setMode('online');
     setViewStage('play');
     setJoinCodeInput(clean);
-    void joinViaFirestore(clean);
-  }, [pendingArcadeJoinCode, clearPendingArcadeJoinCode, setTrackedArcadeRoom, joinViaFirestore]);
+    void joinOnlineAuto(clean);
+  }, [pendingArcadeJoinCode, clearPendingArcadeJoinCode, setTrackedArcadeRoom, joinOnlineAuto]);
 
   // Sync background turn watcher when seated in a Firestore arcade room
   useEffect(() => {
@@ -991,7 +1079,11 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
     setOnlineAuthNeeded(false);
     suppressSyncErrorClearRef.current = false;
     setInvitingFriendUid(target.uid);
-    const hadRoom = Boolean(roomCode && activeTransportRef.current === 'firestore');
+    const hadRoom = Boolean(
+      roomCode &&
+        (activeTransportRef.current === 'firestore' || activeTransportRef.current === 'ws')
+    );
+    const preferServerTransport = hadRoom && activeTransportRef.current === 'ws';
     const targetGame = (hadRoom && gameState.gameType ? gameState.gameType : selectedGame) as ArcadeGameType;
     try {
       if (!hadRoom) {
@@ -1015,6 +1107,7 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
           avatarId: target.avatarId
         },
         existingRoomCode: hadRoom ? roomCode : null,
+        preferServerTransport,
         preferredArcadeSeat: seatPref
       });
 
@@ -1022,7 +1115,16 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
         if (!result.ok) {
           suppressSyncErrorClearRef.current = true;
         }
-        startFirestoreSub(result.roomCode, result.senderUid);
+        if (result.transport === 'server') {
+          connectAndSendWs({
+            type: 'room:join',
+            code: result.roomCode,
+            playerId,
+            playerName: playerName.trim() || profile?.displayName || user?.displayName || 'Player'
+          });
+        } else {
+          startFirestoreSub(result.roomCode, result.senderUid);
+        }
       } else if (!result.ok && !hadRoom) {
         setConnStatus('disconnected');
       }
@@ -1060,7 +1162,7 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
       if (pending?.kind === 'create') {
         await createViaFirestore(selectedGame);
       } else if (pending?.kind === 'join') {
-        await joinViaFirestore(pending.code);
+        await joinOnlineAuto(pending.code);
       } else if (pending?.kind === 'invite') {
         await handleInviteFriendToArcade(pending.target);
       } else {

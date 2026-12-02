@@ -17,6 +17,9 @@ import {
   formatFriendlyFirestoreError,
   googleProvider,
   handleFirestoreError,
+  isFirestoreQuotaCooldownActive,
+  isFirestoreQuotaError,
+  markFirestoreQuotaCooldown,
   OperationType,
   waitForAuthReady
 } from './firebase';
@@ -618,6 +621,9 @@ export async function createFirestoreChessRoom(params: {
             const retrySnap = await getDoc(roomRef);
             exists = retrySnap.exists();
           } catch (retryErr) {
+            if (isFirestoreQuotaError(retryErr)) {
+              markFirestoreQuotaCooldown();
+            }
             if (isPermissionDeniedError(retryErr)) {
               handleFirestoreError(retryErr, OperationType.GET, path);
             }
@@ -627,6 +633,9 @@ export async function createFirestoreChessRoom(params: {
           handleFirestoreError(err, OperationType.GET, path);
         }
       } else {
+        if (isFirestoreQuotaError(err)) {
+          markFirestoreQuotaCooldown();
+        }
         throw err;
       }
     }
@@ -669,6 +678,9 @@ export async function createFirestoreChessRoom(params: {
             await setDoc(roomRef, payload);
             return { code, uid };
           } catch (retryErr) {
+            if (isFirestoreQuotaError(retryErr)) {
+              markFirestoreQuotaCooldown();
+            }
             if (isPermissionDeniedError(retryErr)) {
               handleFirestoreError(retryErr, OperationType.CREATE, path);
             }
@@ -676,6 +688,9 @@ export async function createFirestoreChessRoom(params: {
           }
         }
         handleFirestoreError(err, OperationType.CREATE, path);
+      }
+      if (isFirestoreQuotaError(err)) {
+        markFirestoreQuotaCooldown();
       }
       throw err;
     }
@@ -718,6 +733,13 @@ export async function joinFirestoreChessRoom(params: {
 
       const existingMatch = findSeatForUser(whiteSeats, blackSeats, uid, safePlayerId);
       if (existingMatch) {
+        if (
+          existingMatch.seat.uid === uid &&
+          existingMatch.seat.playerId === safePlayerId &&
+          existingMatch.seat.name === safeName
+        ) {
+          return data;
+        }
         if (existingMatch.side === 'A') {
           whiteSeats[existingMatch.index] = createHumanSeat({ uid, playerId: safePlayerId, name: safeName });
         } else {
@@ -814,6 +836,9 @@ export async function joinFirestoreChessRoom(params: {
           await auth.currentUser.getIdToken(true);
           return await executeJoinTransaction();
         } catch (retryErr) {
+          if (isFirestoreQuotaError(retryErr)) {
+            markFirestoreQuotaCooldown();
+          }
           if (isPermissionDeniedError(retryErr)) {
             handleFirestoreError(retryErr, OperationType.UPDATE, path);
           }
@@ -821,6 +846,9 @@ export async function joinFirestoreChessRoom(params: {
         }
       }
       handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+    if (isFirestoreQuotaError(err)) {
+      markFirestoreQuotaCooldown();
     }
     throw err;
   }
@@ -975,6 +1003,9 @@ export function subscribeFirestoreChessRoom(params: {
       params.onSync(roomDocToViewPayload(data, params.uid, params.playerId));
     },
     (err) => {
+      if (isFirestoreQuotaError(err)) {
+        markFirestoreQuotaCooldown();
+      }
       if (isPermissionDeniedError(err)) {
         try {
           handleFirestoreError(err, OperationType.GET, path);
@@ -1222,6 +1253,9 @@ export async function sendFirestoreChessMove(params: {
       latestRoomDocCache.set(cleanCode, committedDoc);
     }
   } catch (err) {
+    if (isFirestoreQuotaError(err)) {
+      markFirestoreQuotaCooldown();
+    }
     if (isPermissionDeniedError(err)) {
       handleFirestoreError(err, OperationType.UPDATE, path);
     }
@@ -1563,7 +1597,7 @@ export function watchChessRoomSummary(
   onSummary: (summary: ChessRoomTurnSummary) => void
 ): Unsubscribe {
   const cleanCode = sanitizeRoomCode(code);
-  if (!cleanCode || !auth.currentUser?.uid) return () => {};
+  if (!cleanCode || !auth.currentUser?.uid || isFirestoreQuotaCooldownActive()) return () => {};
   const roomRef = doc(db, CHESS_ROOMS_COLLECTION, cleanCode);
   return onSnapshot(
     roomRef,
@@ -1582,8 +1616,10 @@ export function watchChessRoomSummary(
         opponentName: oppName || null
       });
     },
-    () => {
-      // Background watcher errors are non-fatal
+    (err) => {
+      if (isFirestoreQuotaError(err)) {
+        markFirestoreQuotaCooldown();
+      }
     }
   );
 }

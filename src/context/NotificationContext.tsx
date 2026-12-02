@@ -7,7 +7,11 @@ import React, {
   useRef,
   useState
 } from 'react';
-import { auth } from '../services/firebase';
+import {
+  auth,
+  isFirestoreQuotaError,
+  markFirestoreQuotaCooldown
+} from '../services/firebase';
 import { useAuth } from './AuthContext';
 import {
   ChatProfile,
@@ -16,6 +20,8 @@ import {
   UserContact,
   deriveFriendCode,
   fetchDiscoverableProfilesCached,
+  getDiscoverablePreference,
+  isProfileOnlineNow,
   subscribeMyChatThreads,
   subscribeMyContacts,
   subscribeMyGroupChats,
@@ -26,6 +32,13 @@ import {
   respondToGameInvite,
   subscribeMyGameInvites
 } from '../services/inviteService';
+import {
+  canUseSameOriginServer,
+  checkSameOriginServerSupported,
+  respondServerGameInvite,
+  sendServerHeartbeat,
+  subscribeServerInvitesWs
+} from '../services/serverRelay';
 import { watchChessRoomSummary } from '../services/chessRoomService';
 import { watchArcadeRoomSummary } from '../services/arcadeRoomService';
 import type { PieceColor } from '../utils/chessEngine';
@@ -129,16 +142,21 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
   onNavigateSpace,
   onOpenChat
 }) => {
-  const { user } = useAuth();
+  const { user, profile } = useAuth();
   const isFirebaseReady = Boolean(user?.uid && auth.currentUser?.uid === user.uid);
   const myUid = isFirebaseReady ? user!.uid : '';
+  const myDisplayName =
+    profile?.displayName || user?.displayName || (myUid ? `Player_${myUid.slice(0, 5)}` : 'Player');
+  const myAvatarId = profile?.avatarId || 'melon_classic';
 
   const [toasts, setToasts] = useState<AppToast[]>([]);
   const [contacts, setContacts] = useState<UserContact[]>([]);
-  const [directoryProfiles, setDirectoryProfiles] = useState<ChatProfile[]>([]);
+  const [firestoreDirectory, setFirestoreDirectory] = useState<ChatProfile[]>([]);
+  const [serverDirectory, setServerDirectory] = useState<ChatProfile[]>([]);
   const [directThreads, setDirectThreads] = useState<ChatThread[]>([]);
   const [groupChats, setGroupChats] = useState<GroupChat[]>([]);
-  const [invites, setInvites] = useState<GameInvite[]>([]);
+  const [firestoreInvites, setFirestoreInvites] = useState<GameInvite[]>([]);
+  const [serverInvites, setServerInvites] = useState<GameInvite[]>([]);
 
   const [pendingChessJoinCode, setPendingChessJoinCode] = useState<string | null>(null);
   const [pendingChessPreferredTeam, setPendingChessPreferredTeam] = useState<PieceColor | null>(null);
@@ -248,31 +266,113 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
     [playNotificationChime]
   );
 
+  const directoryProfiles = useMemo<ChatProfile[]>(() => {
+    const byUid = new Map<string, ChatProfile>();
+    for (const p of firestoreDirectory) {
+      if (p?.userId) byUid.set(p.userId, p);
+    }
+    for (const sp of serverDirectory) {
+      if (!sp?.userId) continue;
+      const existing = byUid.get(sp.userId);
+      if (!existing) {
+        byUid.set(sp.userId, sp);
+      } else {
+        byUid.set(sp.userId, {
+          ...existing,
+          displayName: sp.displayName || existing.displayName,
+          avatarId: sp.avatarId || existing.avatarId,
+          discoverable: existing.discoverable || sp.discoverable,
+          isOnline: Boolean(sp.isOnline || isProfileOnlineNow(existing)),
+          lastSeenAt:
+            Math.max(timestampToMs(sp.lastSeenAt), timestampToMs(existing.lastSeenAt)) ||
+            sp.lastSeenAt ||
+            existing.lastSeenAt,
+          updatedAt:
+            Math.max(timestampToMs(sp.updatedAt), timestampToMs(existing.updatedAt)) ||
+            sp.updatedAt ||
+            existing.updatedAt
+        });
+      }
+    }
+    const list = Array.from(byUid.values());
+    list.sort((a, b) => {
+      const aOnline = isProfileOnlineNow(a) ? 1 : 0;
+      const bOnline = isProfileOnlineNow(b) ? 1 : 0;
+      if (aOnline !== bOnline) return bOnline - aOnline;
+      return timestampToMs(b.lastSeenAt) - timestampToMs(a.lastSeenAt);
+    });
+    return list;
+  }, [firestoreDirectory, serverDirectory]);
+
+  const invites = useMemo<GameInvite[]>(() => {
+    const byId = new Map<string, GameInvite>();
+    for (const inv of firestoreInvites) {
+      if (inv?.id) byId.set(inv.id, inv);
+    }
+    for (const inv of serverInvites) {
+      if (!inv?.id) continue;
+      const prev = byId.get(inv.id);
+      if (!prev) {
+        byId.set(inv.id, inv);
+      } else {
+        const prevTs = timestampToMs(prev.updatedAt) || timestampToMs(prev.createdAt);
+        const nextTs = timestampToMs(inv.updatedAt) || timestampToMs(inv.createdAt);
+        if (nextTs >= prevTs) {
+          byId.set(inv.id, inv);
+        }
+      }
+    }
+    const list = Array.from(byId.values());
+    list.sort(
+      (a, b) =>
+        (timestampToMs(b.updatedAt) || timestampToMs(b.createdAt)) -
+        (timestampToMs(a.updatedAt) || timestampToMs(a.createdAt))
+    );
+    return list;
+  }, [firestoreInvites, serverInvites]);
+
   const refreshDirectoryProfiles = useCallback(
     async (force = false): Promise<ChatProfile[]> => {
       if (!isFirebaseReady || !myUid) {
-        setDirectoryProfiles([]);
+        setFirestoreDirectory([]);
+        setServerDirectory([]);
         return [];
       }
-      try {
-        const list = await fetchDiscoverableProfilesCached(force);
-        setDirectoryProfiles(list);
-        return list;
-      } catch {
-        return directoryProfiles;
+      const [fsList, srvSnapshot] = await Promise.all([
+        fetchDiscoverableProfilesCached(force).catch(() => firestoreDirectory),
+        canUseSameOriginServer()
+          ? checkSameOriginServerSupported(false).then((ok) =>
+              ok
+                ? sendServerHeartbeat({
+                    displayName: myDisplayName,
+                    avatarId: myAvatarId,
+                    discoverable: getDiscoverablePreference(),
+                    isOnline: true
+                  }).catch(() => null)
+                : null
+            )
+          : Promise.resolve(null)
+      ]);
+      setFirestoreDirectory(fsList);
+      if (srvSnapshot) {
+        setServerDirectory(srvSnapshot.players);
+        setServerInvites(srvSnapshot.invites);
       }
+      return fsList;
     },
-    [isFirebaseReady, myUid]
+    [isFirebaseReady, myUid, myDisplayName, myAvatarId, firestoreDirectory]
   );
 
   // Subscribe to contacts, shared chat threads, group chats, game invites, and fetch cached directory once on sign-in
   useEffect(() => {
     if (!isFirebaseReady || !myUid) {
       setContacts([]);
-      setDirectoryProfiles([]);
+      setFirestoreDirectory([]);
+      setServerDirectory([]);
       setDirectThreads([]);
       setGroupChats([]);
-      setInvites([]);
+      setFirestoreInvites([]);
+      setServerInvites([]);
       threadsInitializedRef.current = false;
       threadVersionMapRef.current.clear();
       groupsInitializedRef.current = false;
@@ -284,16 +384,22 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
     }
 
     let cancelled = false;
+    const handleSubError = (err: unknown) => {
+      if (isFirestoreQuotaError(err)) {
+        markFirestoreQuotaCooldown();
+      }
+    };
+
     void fetchDiscoverableProfilesCached(false)
       .then((list) => {
-        if (!cancelled) setDirectoryProfiles(list);
+        if (!cancelled) setFirestoreDirectory(list);
       })
-      .catch(() => {});
+      .catch(handleSubError);
 
     const unsubContacts = subscribeMyContacts(
       myUid,
       list => setContacts(list),
-      () => {}
+      handleSubError
     );
 
     const unsubThreads = subscribeMyChatThreads(
@@ -344,7 +450,7 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
           );
         }
       },
-      () => {}
+      handleSubError
     );
 
     const unsubGroups = subscribeMyGroupChats(
@@ -386,73 +492,15 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
           );
         }
       },
-      () => {}
+      handleSubError
     );
 
     const unsubInvites = subscribeMyGameInvites(
       myUid,
       (list: GameInvite[]) => {
-        setInvites(list);
-
-        if (!invitesInitializedRef.current) {
-          invitesInitializedRef.current = true;
-          const now = Date.now();
-          for (const inv of list) {
-            seenInviteIdsRef.current.add(inv.id);
-            if (inv.fromUid === myUid) {
-              outgoingStatusRef.current.set(inv.id, inv.status);
-            }
-            // Surface very recent pending invites (< 2 min old) right away on connect
-            const ageMs = now - (timestampToMs(inv.createdAt) || now);
-            if (inv.toUid === myUid && inv.status === 'pending' && ageMs < 120_000) {
-              pushToast(
-                {
-                  kind: 'invite',
-                  title: `${inv.fromName} invited you to play ${inv.gameTitle}!`,
-                  body: 'Tap Accept to jump right into the match — no code needed.',
-                  avatarId: inv.fromAvatarId,
-                  invite: inv
-                },
-                16000
-              );
-            }
-          }
-          return;
-        }
-
-        for (const inv of list) {
-          if (inv.toUid === myUid && inv.status === 'pending' && !seenInviteIdsRef.current.has(inv.id)) {
-            seenInviteIdsRef.current.add(inv.id);
-            pushToast(
-              {
-                kind: 'invite',
-                title: `${inv.fromName} invited you to play ${inv.gameTitle}!`,
-                body: 'Tap Accept to join immediately.',
-                avatarId: inv.fromAvatarId,
-                invite: inv
-              },
-              16000
-            );
-          } else if (inv.fromUid === myUid) {
-            const prevStatus = outgoingStatusRef.current.get(inv.id);
-            outgoingStatusRef.current.set(inv.id, inv.status);
-            if (prevStatus === 'pending' && inv.status === 'accepted') {
-              const targetSpace = inv.gameKind === 'chess' ? 'chess' : 'rooms';
-              pushToast(
-                {
-                  kind: 'turn',
-                  title: `${inv.toName} accepted your ${inv.gameTitle} invite!`,
-                  body: 'Your opponent is entering the room now.',
-                  targetSpace,
-                  roomCode: inv.roomCode
-                },
-                8000
-              );
-            }
-          }
-        }
+        setFirestoreInvites(list);
       },
-      () => {}
+      handleSubError
     );
 
     return () => {
@@ -463,6 +511,111 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
       unsubInvites();
     };
   }, [isFirebaseReady, myUid, pushToast]);
+
+  // Parallel server-relay WebSocket + heartbeat sync (zero Firestore reads) so invites work even if daily quota runs out
+  useEffect(() => {
+    if (!isFirebaseReady || !myUid || !canUseSameOriginServer()) {
+      return;
+    }
+
+    let cancelled = false;
+    const discoverable = getDiscoverablePreference();
+
+    const unsubWs = subscribeServerInvitesWs({
+      uid: myUid,
+      displayName: myDisplayName,
+      avatarId: myAvatarId,
+      discoverable,
+      onSync: (snap) => {
+        if (cancelled) return;
+        setServerDirectory(snap.players);
+        setServerInvites(snap.invites);
+      }
+    });
+
+    void checkSameOriginServerSupported(false).then((supported) => {
+      if (!supported || cancelled) return;
+      void sendServerHeartbeat({
+        displayName: myDisplayName,
+        avatarId: myAvatarId,
+        discoverable,
+        isOnline: true
+      })
+        .then((snap) => {
+          if (cancelled) return;
+          setServerDirectory(snap.players);
+          setServerInvites(snap.invites);
+        })
+        .catch(() => {});
+    });
+
+    return () => {
+      cancelled = true;
+      unsubWs();
+    };
+  }, [isFirebaseReady, myUid, myDisplayName, myAvatarId]);
+
+  // Surface invite arrival/acceptance toasts uniformly across Firestore and server relay
+  useEffect(() => {
+    if (!isFirebaseReady || !myUid) return;
+
+    if (!invitesInitializedRef.current) {
+      invitesInitializedRef.current = true;
+      const now = Date.now();
+      for (const inv of invites) {
+        seenInviteIdsRef.current.add(inv.id);
+        if (inv.fromUid === myUid) {
+          outgoingStatusRef.current.set(inv.id, inv.status);
+        }
+        const ageMs = now - (timestampToMs(inv.createdAt) || now);
+        if (inv.toUid === myUid && inv.status === 'pending' && ageMs < 120_000) {
+          pushToast(
+            {
+              kind: 'invite',
+              title: `${inv.fromName} invited you to play ${inv.gameTitle}!`,
+              body: 'Tap Accept to jump right into the match — no code needed.',
+              avatarId: inv.fromAvatarId,
+              invite: inv
+            },
+            16000
+          );
+        }
+      }
+      return;
+    }
+
+    for (const inv of invites) {
+      if (inv.toUid === myUid && inv.status === 'pending' && !seenInviteIdsRef.current.has(inv.id)) {
+        seenInviteIdsRef.current.add(inv.id);
+        pushToast(
+          {
+            kind: 'invite',
+            title: `${inv.fromName} invited you to play ${inv.gameTitle}!`,
+            body: 'Tap Accept to join immediately.',
+            avatarId: inv.fromAvatarId,
+            invite: inv
+          },
+          16000
+        );
+      } else if (inv.fromUid === myUid) {
+        const prevStatus = outgoingStatusRef.current.get(inv.id);
+        outgoingStatusRef.current.set(inv.id, inv.status);
+        if (prevStatus === 'pending' && inv.status === 'accepted') {
+          const targetSpace = inv.gameKind === 'chess' ? 'chess' : 'rooms';
+          pushToast(
+            {
+              kind: 'turn',
+              title: `${inv.toName} accepted your ${inv.gameTitle} invite!`,
+              body: 'Your opponent is entering the room now.',
+              targetSpace,
+              roomCode: inv.roomCode
+            },
+            8000
+          );
+        }
+      }
+    }
+  }, [invites, isFirebaseReady, myUid, pushToast]);
 
   // Background Chess Turn Watcher (fires when user browses outside Chess tab)
   useEffect(() => {
@@ -654,9 +807,18 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
       dismissToast(`toast_${invite.id}`);
       setToasts(prev => prev.filter(t => t.invite?.id !== invite.id));
       setLastAcceptedInvite(invite);
-      try {
-        await respondToGameInvite(invite.id, 'accepted');
-      } catch {}
+      if (invite.id.startsWith('srv_')) {
+        setServerInvites(prev =>
+          prev.map(i => (i.id === invite.id ? { ...i, status: 'accepted' } : i))
+        );
+        try {
+          await respondServerGameInvite(invite.id, 'accepted');
+        } catch {}
+      } else {
+        try {
+          await respondToGameInvite(invite.id, 'accepted');
+        } catch {}
+      }
       if (invite.gameKind === 'chess') {
         setPendingChessJoinCode(invite.roomCode);
         onNavigateSpace('chess');
@@ -670,9 +832,18 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
 
   const declineGameInvite = useCallback(async (invite: GameInvite) => {
     setToasts(prev => prev.filter(t => t.invite?.id !== invite.id));
-    try {
-      await respondToGameInvite(invite.id, 'declined');
-    } catch {}
+    if (invite.id.startsWith('srv_')) {
+      setServerInvites(prev =>
+        prev.map(i => (i.id === invite.id ? { ...i, status: 'declined' } : i))
+      );
+      try {
+        await respondServerGameInvite(invite.id, 'declined');
+      } catch {}
+    } else {
+      try {
+        await respondToGameInvite(invite.id, 'declined');
+      } catch {}
+    }
   }, []);
 
   const pushTurnToast = useCallback(

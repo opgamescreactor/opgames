@@ -31,6 +31,7 @@ import {
   refreshGoogleAuthForInvite,
   sendGameInviteWithRoom
 } from '../services/inviteCoordinator';
+import { respondServerGameInvite } from '../services/serverRelay';
 import { deriveFriendCode, isProfileOnlineNow } from '../services/chatService';
 
 interface InviteModalProps {
@@ -109,10 +110,10 @@ export const InviteModal: React.FC<InviteModalProps> = ({
     retryTarget?: InviteRecipient;
   } | null>(null);
 
-  const liveFirebaseUid = auth.currentUser?.uid || '';
-  const myUid = liveFirebaseUid || (user?.uid && isValidInviteTargetUid(user.uid) ? user.uid : '');
+  const liveFirebaseUid = auth.currentUser && !auth.currentUser.isAnonymous ? auth.currentUser.uid : '';
+  const myUid = liveFirebaseUid || (isSignedIn && user?.uid && isValidInviteTargetUid(user.uid) ? user.uid : '');
   const isFirebaseAuthenticated = Boolean(
-    liveFirebaseUid || (isSignedIn && user?.uid && isValidInviteTargetUid(user.uid))
+    liveFirebaseUid || (isSignedIn && user?.uid && !user.isAnonymous && isValidInviteTargetUid(user.uid))
   );
   const myDisplayName =
     profile?.displayName || user?.displayName || 'Player';
@@ -326,7 +327,11 @@ export const InviteModal: React.FC<InviteModalProps> = ({
   const handleCancelInvite = async (inviteId: string) => {
     setCancellingInviteId(inviteId);
     try {
-      await cancelGameInvite(inviteId);
+      if (inviteId.startsWith('srv_')) {
+        await respondServerGameInvite(inviteId, 'cancelled');
+      } else {
+        await cancelGameInvite(inviteId);
+      }
     } finally {
       setCancellingInviteId(null);
     }

@@ -25,11 +25,18 @@ import {
   createHumanSeat,
   fillOpenSeatsWithChessBots,
   getActiveChessSeatIndex,
+  getFirstHumanInSeats,
   getTeamSize,
   normalizeTeamMode,
   summarizeTeamDisplayName
 } from '../src/utils/teamModes.ts';
 import type { TeamMode, TeamSeat } from '../src/utils/teamModes.ts';
+import {
+  isAllowedSameOriginRequest,
+  requireSameOriginMiddleware,
+  verifyFirebaseBearerHeader,
+  verifyRawFirebaseToken
+} from './firebaseAuthVerify.ts';
 
 interface WsChessSlot {
   id: string;
@@ -101,17 +108,24 @@ function isRoomGameOver(room: ChessRoom): boolean {
 
 function findChessHumanSeat(
   room: ChessRoom,
-  playerId: string
+  playerId: string,
+  verifiedUid?: string | null
 ): { color: PieceColor; index: number; seat: TeamSeat } | null {
   for (let i = 0; i < room.whiteSeats.length; i++) {
     const s = room.whiteSeats[i];
-    if (s.kind === 'human' && (s.playerId === playerId || s.uid === playerId)) {
+    if (
+      s.kind === 'human' &&
+      (s.playerId === playerId || (verifiedUid && s.uid === verifiedUid) || s.uid === playerId)
+    ) {
       return { color: 'w', index: i, seat: s };
     }
   }
   for (let i = 0; i < room.blackSeats.length; i++) {
     const s = room.blackSeats[i];
-    if (s.kind === 'human' && (s.playerId === playerId || s.uid === playerId)) {
+    if (
+      s.kind === 'human' &&
+      (s.playerId === playerId || (verifiedUid && s.uid === verifiedUid) || s.uid === playerId)
+    ) {
       return { color: 'b', index: i, seat: s };
     }
   }
@@ -166,7 +180,7 @@ function syncRoomClockNow(room: ChessRoom, now: number): boolean {
 
 export function attachChessRoomServer(httpServer: http.Server, app: express.Express) {
   const rooms = new Map<string, ChessRoom>();
-  const wsMeta = new WeakMap<WebSocket, { roomCode?: string; playerId?: string }>();
+  const wsMeta = new WeakMap<WebSocket, { roomCode?: string; playerId?: string; verifiedUid?: string | null }>();
 
   const wss = new WebSocketServer({ noServer: true });
 
@@ -187,12 +201,13 @@ export function attachChessRoomServer(httpServer: http.Server, app: express.Expr
   }, 5 * 60 * 1000).unref();
 
   app.get('/api/chess/room/:code', (req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
     const code = sanitizeRoomCode(req.params.code);
     const room = rooms.get(code);
     if (!room) {
       return res.json({ exists: false, code });
     }
+    const wOpen = room.whiteSeats.some(s => s.kind === 'open');
+    const bOpen = room.blackSeats.some(s => s.kind === 'open');
     return res.json({
       exists: true,
       code: room.code,
@@ -200,13 +215,81 @@ export function attachChessRoomServer(httpServer: http.Server, app: express.Expr
       timeControlId: room.timeControlId,
       hasWhite: room.whiteSeats.some(s => s.kind !== 'open'),
       hasBlack: room.blackSeats.some(s => s.kind !== 'open'),
+      joinable: wOpen || bOpen || room.history.length === 0,
       moveCount: room.history.length
     });
   });
 
-  const buildSyncPayload = (room: ChessRoom, recipientPlayerId?: string) => {
+  app.post('/api/chess/room', requireSameOriginMiddleware, async (req, res) => {
+    const verified = await verifyFirebaseBearerHeader(req);
+    if (!verified) {
+      return res.status(401).json({ ok: false, error: 'Valid Firebase session required.' });
+    }
+    const uid = verified.uid;
+    const code = generateRoomCode(rooms);
+    const playerId = String(req.body?.playerId || uid).trim().slice(0, 64) || uid;
+    const playerName = sanitizeName(req.body?.playerName ?? verified.name);
+    const teamMode: TeamMode = normalizeTeamMode(req.body?.teamMode);
+    const pref: PieceColor =
+      req.body?.preferredColor === 'b'
+        ? 'b'
+        : req.body?.preferredColor === 'random'
+        ? Math.random() < 0.5
+          ? 'w'
+          : 'b'
+        : 'w';
+    const tc = getTimeControlById(
+      typeof req.body?.timeControlId === 'string' ? req.body.timeControlId : 'none'
+    );
+
+    let whiteSeats = createEmptySeats(teamMode);
+    let blackSeats = createEmptySeats(teamMode);
+    const creatorSeat = createHumanSeat({ uid, playerId, name: playerName });
+    if (pref === 'w') whiteSeats[0] = creatorSeat;
+    else blackSeats[0] = creatorSeat;
+
+    if (req.body?.fillBots) {
+      const filled = fillOpenSeatsWithChessBots(
+        whiteSeats,
+        blackSeats,
+        typeof req.body?.primaryBotId === 'string' ? req.body.primaryBotId : 'clara'
+      );
+      whiteSeats = filled.whiteSeats;
+      blackSeats = filled.blackSeats;
+    }
+
+    const sockets = new Map<string, WsChessSlot>();
+    sockets.set(playerId, { id: playerId, name: playerName, elo: 1200, ws: null });
+
+    const room: ChessRoom = {
+      code,
+      teamMode,
+      state: createInitialState(),
+      history: [],
+      whiteSeats,
+      blackSeats,
+      sockets,
+      spectators: new Map(),
+      resignedWinner: null,
+      timeoutWinner: null,
+      timeControlId: tc.id,
+      baseMs: tc.baseMs,
+      incMs: tc.incMs,
+      whiteTimeMs: tc.baseMs,
+      blackTimeMs: tc.baseMs,
+      clockLastTickAt: null,
+      rematchVotes: new Set(),
+      botTimer: null,
+      createdAt: Date.now(),
+      lastActivityAt: Date.now()
+    };
+    rooms.set(code, room);
+    return res.json({ ok: true, code, uid });
+  });
+
+  const buildSyncPayload = (room: ChessRoom, recipientPlayerId?: string, recipientUid?: string | null) => {
     const teamSize = getTeamSize(room.teamMode);
-    const match = recipientPlayerId ? findChessHumanSeat(room, recipientPlayerId) : null;
+    const match = recipientPlayerId ? findChessHumanSeat(room, recipientPlayerId, recipientUid) : null;
     const myColor: PieceColor | 'spectator' = match ? match.color : 'spectator';
     const mySeatIndex = match ? match.index : null;
     const activeSeatIndex = getActiveChessSeatIndex(room.history.length, room.state.turn, teamSize);
@@ -240,6 +323,9 @@ export function attachChessRoomServer(httpServer: http.Server, app: express.Expr
       s => s.kind === 'bot' || (s.kind === 'human' && s.playerId && room.sockets.get(s.playerId)?.ws?.readyState === WebSocket.OPEN)
     );
 
+    const wLead = getFirstHumanInSeats(room.whiteSeats);
+    const bLead = getFirstHumanInSeats(room.blackSeats);
+
     return {
       type: 'room:sync',
       code: room.code,
@@ -270,6 +356,7 @@ export function attachChessRoomServer(httpServer: http.Server, app: express.Expr
       players: {
         w: wFilled
           ? {
+              uid: wLead?.uid || undefined,
               name: summarizeTeamDisplayName(room.whiteSeats, 'White'),
               elo: 1200,
               connected: wConnected
@@ -277,6 +364,7 @@ export function attachChessRoomServer(httpServer: http.Server, app: express.Expr
           : null,
         b: bFilled
           ? {
+              uid: bLead?.uid || undefined,
               name: summarizeTeamDisplayName(room.blackSeats, 'Black'),
               elo: 1200,
               connected: bConnected
@@ -297,11 +385,13 @@ export function attachChessRoomServer(httpServer: http.Server, app: express.Expr
   const broadcastRoom = (room: ChessRoom) => {
     for (const [pId, slot] of room.sockets.entries()) {
       if (slot.ws) {
-        sendJson(slot.ws, buildSyncPayload(room, pId));
+        const meta = wsMeta.get(slot.ws);
+        sendJson(slot.ws, buildSyncPayload(room, pId, meta?.verifiedUid));
       }
     }
     for (const [specId, ws] of room.spectators.entries()) {
-      sendJson(ws, buildSyncPayload(room, specId));
+      const meta = wsMeta.get(ws);
+      sendJson(ws, buildSyncPayload(room, specId, meta?.verifiedUid));
     }
     scheduleBotTurnIfNeeded(room);
   };
@@ -405,10 +495,14 @@ export function attachChessRoomServer(httpServer: http.Server, app: express.Expr
   httpServer.on('upgrade', (req, socket, head) => {
     const pathname = (req.url || '').split('?')[0];
     if (pathname === '/ws/chess') {
+      if (!isAllowedSameOriginRequest(req)) {
+        socket.destroy();
+        return;
+      }
       wss.handleUpgrade(req, socket, head, ws => {
         wss.emit('connection', ws, req);
       });
-    } else if (pathname !== '/ws/arcade') {
+    } else if (pathname !== '/ws/arcade' && pathname !== '/ws/invites') {
       socket.destroy();
     }
   });
@@ -416,7 +510,7 @@ export function attachChessRoomServer(httpServer: http.Server, app: express.Expr
   wss.on('connection', ws => {
     wsMeta.set(ws, {});
 
-    ws.on('message', raw => {
+    ws.on('message', async raw => {
       let msg: any;
       try {
         msg = JSON.parse(String(raw));
@@ -434,6 +528,16 @@ export function attachChessRoomServer(httpServer: http.Server, app: express.Expr
       if (!playerId) {
         sendJson(ws, { type: 'room:error', message: 'Missing player identity.' });
         return;
+      }
+
+      let verifiedUid = wsMeta.get(ws)?.verifiedUid || null;
+      if (typeof msg.authToken === 'string' && msg.authToken.trim()) {
+        const verified = await verifyRawFirebaseToken(msg.authToken);
+        if (verified?.uid) {
+          verifiedUid = verified.uid;
+          const prevMeta = wsMeta.get(ws) || {};
+          wsMeta.set(ws, { ...prevMeta, verifiedUid });
+        }
       }
 
       if (msg.type === 'room:create') {
@@ -455,7 +559,7 @@ export function attachChessRoomServer(httpServer: http.Server, app: express.Expr
 
         let whiteSeats = createEmptySeats(teamMode);
         let blackSeats = createEmptySeats(teamMode);
-        const creatorSeat = createHumanSeat({ uid: null, playerId, name: playerName });
+        const creatorSeat = createHumanSeat({ uid: verifiedUid, playerId, name: playerName });
         if (pref === 'w') whiteSeats[0] = creatorSeat;
         else blackSeats[0] = creatorSeat;
 
@@ -495,7 +599,7 @@ export function attachChessRoomServer(httpServer: http.Server, app: express.Expr
           lastActivityAt: Date.now()
         };
         rooms.set(code, room);
-        wsMeta.set(ws, { roomCode: code, playerId });
+        wsMeta.set(ws, { roomCode: code, playerId, verifiedUid });
         broadcastRoom(room);
         return;
       }
@@ -514,9 +618,11 @@ export function attachChessRoomServer(httpServer: http.Server, app: express.Expr
         const playerName = sanitizeName(msg.playerName);
         room.lastActivityAt = Date.now();
 
-        const existing = findChessHumanSeat(room, playerId);
+        const existing = findChessHumanSeat(room, playerId, verifiedUid);
         if (existing) {
           existing.seat.name = playerName;
+          if (!existing.seat.uid && verifiedUid) existing.seat.uid = verifiedUid;
+          existing.seat.playerId = playerId;
           room.sockets.set(playerId, { id: playerId, name: playerName, elo: 1200, ws });
         } else {
           const wOpen = room.whiteSeats.findIndex(s => s.kind === 'open');
@@ -560,7 +666,7 @@ export function attachChessRoomServer(httpServer: http.Server, app: express.Expr
           }
 
           if (chosenColor && chosenIdx >= 0) {
-            const seat = createHumanSeat({ uid: null, playerId, name: playerName });
+            const seat = createHumanSeat({ uid: verifiedUid, playerId, name: playerName });
             if (chosenColor === 'w') room.whiteSeats[chosenIdx] = seat;
             else room.blackSeats[chosenIdx] = seat;
             room.sockets.set(playerId, { id: playerId, name: playerName, elo: 1200, ws });
@@ -569,7 +675,7 @@ export function attachChessRoomServer(httpServer: http.Server, app: express.Expr
           }
         }
 
-        wsMeta.set(ws, { roomCode: code, playerId });
+        wsMeta.set(ws, { roomCode: code, playerId, verifiedUid });
         broadcastRoom(room);
         return;
       }
@@ -579,7 +685,7 @@ export function attachChessRoomServer(httpServer: http.Server, app: express.Expr
         const code = sanitizeRoomCode(msg.code || meta?.roomCode);
         const room = rooms.get(code);
         if (room) {
-          const match = findChessHumanSeat(room, playerId);
+          const match = findChessHumanSeat(room, playerId, verifiedUid);
           if (match && room.history.length === 0) {
             const open = { kind: 'open' as const, uid: null, playerId: null, name: null, botId: null };
             if (match.color === 'w') room.whiteSeats[match.index] = open;
@@ -592,7 +698,7 @@ export function attachChessRoomServer(httpServer: http.Server, app: express.Expr
           room.spectators.delete(playerId);
           broadcastRoom(room);
         }
-        wsMeta.set(ws, {});
+        wsMeta.set(ws, { verifiedUid });
         return;
       }
 
@@ -606,7 +712,7 @@ export function attachChessRoomServer(httpServer: http.Server, app: express.Expr
       if (msg.type === 'room:switch_team') {
         if (isRoomGameOver(room) || room.history.length > 0) return;
         const targetColor: PieceColor = msg.targetColor === 'b' ? 'b' : 'w';
-        const current = findChessHumanSeat(room, playerId);
+        const current = findChessHumanSeat(room, playerId, verifiedUid);
         const targetList = targetColor === 'w' ? room.whiteSeats : room.blackSeats;
         const openIdx = targetList.findIndex(s => s.kind === 'open' || s.kind === 'bot');
         if (openIdx < 0) return;
@@ -618,7 +724,7 @@ export function attachChessRoomServer(httpServer: http.Server, app: express.Expr
           if (current.color === 'w') room.whiteSeats[current.index] = open;
           else room.blackSeats[current.index] = open;
         }
-        targetList[openIdx] = createHumanSeat({ uid: null, playerId, name: playerName });
+        targetList[openIdx] = createHumanSeat({ uid: verifiedUid, playerId, name: playerName });
         room.sockets.set(playerId, { id: playerId, name: playerName, elo: 1200, ws });
         room.spectators.delete(playerId);
         room.lastActivityAt = Date.now();
@@ -628,7 +734,7 @@ export function attachChessRoomServer(httpServer: http.Server, app: express.Expr
 
       if (msg.type === 'room:fill_bots') {
         if (isRoomGameOver(room)) return;
-        const match = findChessHumanSeat(room, playerId);
+        const match = findChessHumanSeat(room, playerId, verifiedUid);
         if (!match) return;
         const filled = fillOpenSeatsWithChessBots(
           room.whiteSeats,
@@ -644,7 +750,7 @@ export function attachChessRoomServer(httpServer: http.Server, app: express.Expr
 
       if (msg.type === 'room:clear_bots') {
         if (isRoomGameOver(room) || room.history.length > 0) return;
-        const match = findChessHumanSeat(room, playerId);
+        const match = findChessHumanSeat(room, playerId, verifiedUid);
         if (!match) return;
         room.whiteSeats = clearBotSeats(room.whiteSeats);
         room.blackSeats = clearBotSeats(room.blackSeats);
@@ -663,26 +769,30 @@ export function attachChessRoomServer(httpServer: http.Server, app: express.Expr
         }
 
         if (typeof msg.moveIndex === 'number' && msg.moveIndex !== room.history.length) {
-          sendJson(ws, buildSyncPayload(room, playerId));
+          sendJson(ws, buildSyncPayload(room, playerId, verifiedUid));
           return;
         }
         if (isRoomGameOver(room)) {
-          sendJson(ws, buildSyncPayload(room, playerId));
+          sendJson(ws, buildSyncPayload(room, playerId, verifiedUid));
           return;
         }
 
         const teamSize = getTeamSize(room.teamMode);
         const activeIdx = getActiveChessSeatIndex(room.history.length, room.state.turn, teamSize);
         const activeSeat = (room.state.turn === 'w' ? room.whiteSeats : room.blackSeats)[activeIdx];
-        if (!activeSeat || activeSeat.kind !== 'human' || activeSeat.playerId !== playerId) {
+        const isActiveOwner =
+          activeSeat &&
+          activeSeat.kind === 'human' &&
+          (activeSeat.playerId === playerId || (verifiedUid && activeSeat.uid === verifiedUid));
+        if (!isActiveOwner) {
           sendJson(ws, { type: 'room:error', message: 'Not your turn.' });
-          sendJson(ws, buildSyncPayload(room, playerId));
+          sendJson(ws, buildSyncPayload(room, playerId, verifiedUid));
           return;
         }
 
         const reqMove = msg.move as Partial<ChessMove> | undefined;
         if (!reqMove?.from || !reqMove?.to) {
-          sendJson(ws, buildSyncPayload(room, playerId));
+          sendJson(ws, buildSyncPayload(room, playerId, verifiedUid));
           return;
         }
 

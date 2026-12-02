@@ -344,14 +344,41 @@ export function extractRawErrorMessage(err: unknown): string {
   return extractFirestoreErrorDetails(err).error;
 }
 
-let quotaCooldownUntilMs = 0;
+const SESSION_QUOTA_COOLDOWN_KEY = 'owen_fb_quota_until_v1';
+
+let quotaCooldownUntilMs = (() => {
+  if (typeof window === 'undefined') return 0;
+  try {
+    const raw = window.sessionStorage.getItem(SESSION_QUOTA_COOLDOWN_KEY);
+    const parsed = raw ? Number(raw) : 0;
+    return Number.isFinite(parsed) && parsed > Date.now() ? parsed : 0;
+  } catch {
+    return 0;
+  }
+})();
 
 export function markFirestoreQuotaCooldown(durationMs = 5 * 60 * 1000): void {
   quotaCooldownUntilMs = Math.max(quotaCooldownUntilMs, Date.now() + durationMs);
+  if (typeof window !== 'undefined') {
+    try {
+      window.sessionStorage.setItem(SESSION_QUOTA_COOLDOWN_KEY, String(quotaCooldownUntilMs));
+    } catch {}
+  }
 }
 
 export function isFirestoreQuotaCooldownActive(): boolean {
-  return Date.now() < quotaCooldownUntilMs;
+  if (Date.now() < quotaCooldownUntilMs) return true;
+  if (typeof window !== 'undefined') {
+    try {
+      const raw = window.sessionStorage.getItem(SESSION_QUOTA_COOLDOWN_KEY);
+      const parsed = raw ? Number(raw) : 0;
+      if (Number.isFinite(parsed) && parsed > Date.now()) {
+        quotaCooldownUntilMs = parsed;
+        return true;
+      }
+    } catch {}
+  }
+  return false;
 }
 
 export function isFirestoreQuotaError(err: unknown): boolean {
@@ -396,7 +423,7 @@ export function formatFriendlyFirestoreError(
 ): string {
   if (isFirestoreQuotaError(err)) {
     markFirestoreQuotaCooldown();
-    return 'Daily cloud database quota reached — local saves and offline play keep working automatically.';
+    return 'Daily cloud database quota reached — using live server rooms and local saves automatically.';
   }
   const { error: raw, path } = extractFirestoreErrorDetails(err);
   const lower = raw.toLowerCase();
@@ -441,7 +468,7 @@ export function formatFriendlyFirestoreError(
 
 const SESSION_CONN_FLAG = 'owen_fb_conn_checked_v1';
 
-// Lightweight connection check — runs at most once per browser session to avoid redundant server reads
+// Explicit connection check (not auto-executed on mount so idle sessions use zero server reads)
 export async function testConnection(): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return false;
@@ -470,30 +497,5 @@ export async function testConnection(): Promise<boolean> {
       sessionStorage.setItem(SESSION_CONN_FLAG, '1');
     } catch {}
     return true;
-  }
-}
-
-if (typeof window !== 'undefined') {
-  const alreadyChecked = (() => {
-    try {
-      return sessionStorage.getItem(SESSION_CONN_FLAG) === '1';
-    } catch {
-      return false;
-    }
-  })();
-
-  if (!alreadyChecked) {
-    const scheduleConnectionCheck = () => {
-      void waitForAuthReady().then(() => {
-        setTimeout(() => {
-          testConnection().catch(() => {});
-        }, 1200);
-      });
-    };
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      window.addEventListener('online', scheduleConnectionCheck, { once: true });
-    } else {
-      scheduleConnectionCheck();
-    }
   }
 }

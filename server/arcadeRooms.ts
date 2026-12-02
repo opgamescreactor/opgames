@@ -21,11 +21,18 @@ import {
   createHumanSeat,
   fillOpenSeatsWithArcadeBots,
   getActiveArcadeSeatIndex,
+  getFirstHumanInSeats,
   getTeamSize,
   normalizeTeamMode,
   summarizeTeamDisplayName
 } from '../src/utils/teamModes.ts';
 import type { TeamMode, TeamSeat } from '../src/utils/teamModes.ts';
+import {
+  isAllowedSameOriginRequest,
+  requireSameOriginMiddleware,
+  verifyFirebaseBearerHeader,
+  verifyRawFirebaseToken
+} from './firebaseAuthVerify.ts';
 
 interface WsHumanSlot {
   id: string;
@@ -83,17 +90,24 @@ function isRoomGameOver(room: ArcadeRoom): boolean {
 
 function findHumanSeat(
   room: ArcadeRoom,
-  playerId: string
+  playerId: string,
+  verifiedUid?: string | null
 ): { team: ArcadePlayer; index: number; seat: TeamSeat } | null {
   for (let i = 0; i < room.team1Seats.length; i++) {
     const s = room.team1Seats[i];
-    if (s.kind === 'human' && (s.playerId === playerId || s.uid === playerId)) {
+    if (
+      s.kind === 'human' &&
+      (s.playerId === playerId || (verifiedUid && s.uid === verifiedUid) || s.uid === playerId)
+    ) {
       return { team: 'p1', index: i, seat: s };
     }
   }
   for (let i = 0; i < room.team2Seats.length; i++) {
     const s = room.team2Seats[i];
-    if (s.kind === 'human' && (s.playerId === playerId || s.uid === playerId)) {
+    if (
+      s.kind === 'human' &&
+      (s.playerId === playerId || (verifiedUid && s.uid === verifiedUid) || s.uid === playerId)
+    ) {
       return { team: 'p2', index: i, seat: s };
     }
   }
@@ -110,7 +124,7 @@ function getAllHumanIdsInRoom(room: ArcadeRoom): string[] {
 
 export function attachArcadeRoomServer(httpServer: http.Server, app: express.Express) {
   const rooms = new Map<string, ArcadeRoom>();
-  const wsMeta = new WeakMap<WebSocket, { roomCode?: string; playerId?: string }>();
+  const wsMeta = new WeakMap<WebSocket, { roomCode?: string; playerId?: string; verifiedUid?: string | null }>();
 
   const wss = new WebSocketServer({ noServer: true });
 
@@ -131,12 +145,13 @@ export function attachArcadeRoomServer(httpServer: http.Server, app: express.Exp
   }, 5 * 60 * 1000).unref();
 
   app.get('/api/arcade/room/:code', (req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
     const code = sanitizeRoomCode(req.params.code);
     const room = rooms.get(code);
     if (!room) {
       return res.json({ exists: false, code });
     }
+    const p1Open = room.team1Seats.some(s => s.kind === 'open');
+    const p2Open = room.team2Seats.some(s => s.kind === 'open');
     return res.json({
       exists: true,
       code: room.code,
@@ -144,13 +159,76 @@ export function attachArcadeRoomServer(httpServer: http.Server, app: express.Exp
       teamMode: room.teamMode,
       hasP1: room.team1Seats.some(s => s.kind !== 'open'),
       hasP2: room.team2Seats.some(s => s.kind !== 'open'),
+      joinable: p1Open || p2Open || room.moves.length === 0,
       moveCount: room.moves.length
     });
   });
 
-  const buildSyncPayload = (room: ArcadeRoom, recipientPlayerId?: string) => {
+  app.post('/api/arcade/room', requireSameOriginMiddleware, async (req, res) => {
+    const verified = await verifyFirebaseBearerHeader(req);
+    if (!verified) {
+      return res.status(401).json({ ok: false, error: 'Valid Firebase session required.' });
+    }
+    const uid = verified.uid;
+    const gameType: ArcadeGameType = isValidArcadeGameType(req.body?.gameType)
+      ? req.body.gameType
+      : 'connect4';
+    const teamMode: TeamMode = normalizeTeamMode(req.body?.teamMode);
+    const code = generateRoomCode(rooms);
+    const playerId = String(req.body?.playerId || uid).trim().slice(0, 64) || uid;
+    const playerName = sanitizeName(req.body?.playerName ?? verified.name);
+    const pref: ArcadePlayer =
+      req.body?.preferredSeat === 'p2'
+        ? 'p2'
+        : req.body?.preferredSeat === 'random'
+        ? Math.random() < 0.5
+          ? 'p1'
+          : 'p2'
+        : 'p1';
+
+    let team1Seats = createEmptySeats(teamMode);
+    let team2Seats = createEmptySeats(teamMode);
+    const creatorSeat = createHumanSeat({ uid, playerId, name: playerName });
+    if (pref === 'p1') team1Seats[0] = creatorSeat;
+    else team2Seats[0] = creatorSeat;
+
+    if (req.body?.fillBots) {
+      const filled = fillOpenSeatsWithArcadeBots(
+        team1Seats,
+        team2Seats,
+        typeof req.body?.primaryBotId === 'string' ? req.body.primaryBotId : 'orbit-bot'
+      );
+      team1Seats = filled.team1Seats;
+      team2Seats = filled.team2Seats;
+    }
+
+    const sockets = new Map<string, WsHumanSlot>();
+    sockets.set(playerId, { id: playerId, name: playerName, ws: null });
+
+    const room: ArcadeRoom = {
+      code,
+      gameType,
+      teamMode,
+      state: createInitialArcadeState(gameType),
+      moves: [],
+      team1Seats,
+      team2Seats,
+      teamTurnCounts: { p1: 0, p2: 0 },
+      sockets,
+      spectators: new Map(),
+      resignedWinner: null,
+      rematchVotes: new Set(),
+      botTimer: null,
+      createdAt: Date.now(),
+      lastActivityAt: Date.now()
+    };
+    rooms.set(code, room);
+    return res.json({ ok: true, code, uid });
+  });
+
+  const buildSyncPayload = (room: ArcadeRoom, recipientPlayerId?: string, recipientUid?: string | null) => {
     const teamSize = getTeamSize(room.teamMode);
-    const match = recipientPlayerId ? findHumanSeat(room, recipientPlayerId) : null;
+    const match = recipientPlayerId ? findHumanSeat(room, recipientPlayerId, recipientUid) : null;
     const mySeat: ArcadePlayer | 'spectator' = match ? match.team : 'spectator';
     const mySeatIndex = match ? match.index : null;
     const activeSeatIndex = getActiveArcadeSeatIndex(
@@ -168,6 +246,9 @@ export function attachArcadeRoomServer(httpServer: http.Server, app: express.Exp
     const p2HasConnected = room.team2Seats.some(
       s => s.kind === 'bot' || (s.kind === 'human' && s.playerId && room.sockets.get(s.playerId)?.ws?.readyState === WebSocket.OPEN)
     );
+
+    const p1Lead = getFirstHumanInSeats(room.team1Seats);
+    const p2Lead = getFirstHumanInSeats(room.team2Seats);
 
     return {
       type: 'room:sync',
@@ -190,12 +271,14 @@ export function attachArcadeRoomServer(httpServer: http.Server, app: express.Exp
       players: {
         p1: p1Filled
           ? {
+              uid: p1Lead?.uid || undefined,
               name: summarizeTeamDisplayName(room.team1Seats, 'Team 1'),
               connected: p1HasConnected
             }
           : null,
         p2: p2Filled
           ? {
+              uid: p2Lead?.uid || undefined,
               name: summarizeTeamDisplayName(room.team2Seats, 'Team 2'),
               connected: p2HasConnected
             }
@@ -215,11 +298,13 @@ export function attachArcadeRoomServer(httpServer: http.Server, app: express.Exp
   const broadcastRoom = (room: ArcadeRoom) => {
     for (const [pId, slot] of room.sockets.entries()) {
       if (slot.ws) {
-        sendJson(slot.ws, buildSyncPayload(room, pId));
+        const meta = wsMeta.get(slot.ws);
+        sendJson(slot.ws, buildSyncPayload(room, pId, meta?.verifiedUid));
       }
     }
     for (const [specId, ws] of room.spectators.entries()) {
-      sendJson(ws, buildSyncPayload(room, specId));
+      const meta = wsMeta.get(ws);
+      sendJson(ws, buildSyncPayload(room, specId, meta?.verifiedUid));
     }
     scheduleBotTurnIfNeeded(room);
   };
@@ -290,6 +375,10 @@ export function attachArcadeRoomServer(httpServer: http.Server, app: express.Exp
   httpServer.on('upgrade', (req, socket, head) => {
     const pathname = (req.url || '').split('?')[0];
     if (pathname === '/ws/arcade') {
+      if (!isAllowedSameOriginRequest(req)) {
+        socket.destroy();
+        return;
+      }
       wss.handleUpgrade(req, socket, head, ws => {
         wss.emit('connection', ws, req);
       });
@@ -299,7 +388,7 @@ export function attachArcadeRoomServer(httpServer: http.Server, app: express.Exp
   wss.on('connection', ws => {
     wsMeta.set(ws, {});
 
-    ws.on('message', raw => {
+    ws.on('message', async raw => {
       let msg: any;
       try {
         msg = JSON.parse(String(raw));
@@ -317,6 +406,16 @@ export function attachArcadeRoomServer(httpServer: http.Server, app: express.Exp
       if (!playerId) {
         sendJson(ws, { type: 'room:error', message: 'Missing player identity.' });
         return;
+      }
+
+      let verifiedUid = wsMeta.get(ws)?.verifiedUid || null;
+      if (typeof msg.authToken === 'string' && msg.authToken.trim()) {
+        const verified = await verifyRawFirebaseToken(msg.authToken);
+        if (verified?.uid) {
+          verifiedUid = verified.uid;
+          const prevMeta = wsMeta.get(ws) || {};
+          wsMeta.set(ws, { ...prevMeta, verifiedUid });
+        }
       }
 
       if (msg.type === 'room:create') {
@@ -338,7 +437,7 @@ export function attachArcadeRoomServer(httpServer: http.Server, app: express.Exp
 
         let team1Seats = createEmptySeats(teamMode);
         let team2Seats = createEmptySeats(teamMode);
-        const creatorSeat = createHumanSeat({ uid: null, playerId, name: playerName });
+        const creatorSeat = createHumanSeat({ uid: verifiedUid, playerId, name: playerName });
         if (pref === 'p1') team1Seats[0] = creatorSeat;
         else team2Seats[0] = creatorSeat;
 
@@ -373,7 +472,7 @@ export function attachArcadeRoomServer(httpServer: http.Server, app: express.Exp
           lastActivityAt: Date.now()
         };
         rooms.set(code, room);
-        wsMeta.set(ws, { roomCode: code, playerId });
+        wsMeta.set(ws, { roomCode: code, playerId, verifiedUid });
         broadcastRoom(room);
         return;
       }
@@ -392,9 +491,11 @@ export function attachArcadeRoomServer(httpServer: http.Server, app: express.Exp
         const playerName = sanitizeName(msg.playerName);
         room.lastActivityAt = Date.now();
 
-        const existing = findHumanSeat(room, playerId);
+        const existing = findHumanSeat(room, playerId, verifiedUid);
         if (existing) {
           existing.seat.name = playerName;
+          if (!existing.seat.uid && verifiedUid) existing.seat.uid = verifiedUid;
+          existing.seat.playerId = playerId;
           room.sockets.set(playerId, { id: playerId, name: playerName, ws });
         } else {
           const t1Open = room.team1Seats.findIndex(s => s.kind === 'open');
@@ -438,7 +539,7 @@ export function attachArcadeRoomServer(httpServer: http.Server, app: express.Exp
           }
 
           if (chosenTeam && chosenIdx >= 0) {
-            const seat = createHumanSeat({ uid: null, playerId, name: playerName });
+            const seat = createHumanSeat({ uid: verifiedUid, playerId, name: playerName });
             if (chosenTeam === 'p1') room.team1Seats[chosenIdx] = seat;
             else room.team2Seats[chosenIdx] = seat;
             room.sockets.set(playerId, { id: playerId, name: playerName, ws });
@@ -447,7 +548,7 @@ export function attachArcadeRoomServer(httpServer: http.Server, app: express.Exp
           }
         }
 
-        wsMeta.set(ws, { roomCode: code, playerId });
+        wsMeta.set(ws, { roomCode: code, playerId, verifiedUid });
         broadcastRoom(room);
         return;
       }
@@ -457,7 +558,7 @@ export function attachArcadeRoomServer(httpServer: http.Server, app: express.Exp
         const code = sanitizeRoomCode(msg.code || meta?.roomCode);
         const room = rooms.get(code);
         if (room) {
-          const match = findHumanSeat(room, playerId);
+          const match = findHumanSeat(room, playerId, verifiedUid);
           if (match && room.moves.length === 0) {
             const open = { kind: 'open' as const, uid: null, playerId: null, name: null, botId: null };
             if (match.team === 'p1') room.team1Seats[match.index] = open;
@@ -470,7 +571,7 @@ export function attachArcadeRoomServer(httpServer: http.Server, app: express.Exp
           room.spectators.delete(playerId);
           broadcastRoom(room);
         }
-        wsMeta.set(ws, {});
+        wsMeta.set(ws, { verifiedUid });
         return;
       }
 
@@ -484,7 +585,7 @@ export function attachArcadeRoomServer(httpServer: http.Server, app: express.Exp
       if (msg.type === 'room:switch_team') {
         if (isRoomGameOver(room) || room.moves.length > 0) return;
         const targetTeam: ArcadePlayer = msg.targetTeam === 'p2' ? 'p2' : 'p1';
-        const current = findHumanSeat(room, playerId);
+        const current = findHumanSeat(room, playerId, verifiedUid);
         const targetList = targetTeam === 'p1' ? room.team1Seats : room.team2Seats;
         const openIdx = targetList.findIndex(s => s.kind === 'open' || s.kind === 'bot');
         if (openIdx < 0) return;
@@ -496,7 +597,7 @@ export function attachArcadeRoomServer(httpServer: http.Server, app: express.Exp
           if (current.team === 'p1') room.team1Seats[current.index] = open;
           else room.team2Seats[current.index] = open;
         }
-        targetList[openIdx] = createHumanSeat({ uid: null, playerId, name: playerName });
+        targetList[openIdx] = createHumanSeat({ uid: verifiedUid, playerId, name: playerName });
         room.sockets.set(playerId, { id: playerId, name: playerName, ws });
         room.spectators.delete(playerId);
         room.lastActivityAt = Date.now();
@@ -506,7 +607,7 @@ export function attachArcadeRoomServer(httpServer: http.Server, app: express.Exp
 
       if (msg.type === 'room:fill_bots') {
         if (isRoomGameOver(room)) return;
-        const match = findHumanSeat(room, playerId);
+        const match = findHumanSeat(room, playerId, verifiedUid);
         if (!match) return;
         const filled = fillOpenSeatsWithArcadeBots(
           room.team1Seats,
@@ -522,7 +623,7 @@ export function attachArcadeRoomServer(httpServer: http.Server, app: express.Exp
 
       if (msg.type === 'room:clear_bots') {
         if (isRoomGameOver(room) || room.moves.length > 0) return;
-        const match = findHumanSeat(room, playerId);
+        const match = findHumanSeat(room, playerId, verifiedUid);
         if (!match) return;
         room.team1Seats = clearBotSeats(room.team1Seats);
         room.team2Seats = clearBotSeats(room.team2Seats);
@@ -535,20 +636,24 @@ export function attachArcadeRoomServer(httpServer: http.Server, app: express.Exp
         room.lastActivityAt = Date.now();
 
         if (typeof msg.moveIndex === 'number' && msg.moveIndex !== room.moves.length) {
-          sendJson(ws, buildSyncPayload(room, playerId));
+          sendJson(ws, buildSyncPayload(room, playerId, verifiedUid));
           return;
         }
         if (isRoomGameOver(room)) {
-          sendJson(ws, buildSyncPayload(room, playerId));
+          sendJson(ws, buildSyncPayload(room, playerId, verifiedUid));
           return;
         }
 
         const teamSize = getTeamSize(room.teamMode);
         const activeIdx = getActiveArcadeSeatIndex(room.teamTurnCounts, room.state.turn, teamSize);
         const activeSeat = (room.state.turn === 'p1' ? room.team1Seats : room.team2Seats)[activeIdx];
-        if (!activeSeat || activeSeat.kind !== 'human' || activeSeat.playerId !== playerId) {
+        const isActiveOwner =
+          activeSeat &&
+          activeSeat.kind === 'human' &&
+          (activeSeat.playerId === playerId || (verifiedUid && activeSeat.uid === verifiedUid));
+        if (!isActiveOwner) {
           sendJson(ws, { type: 'room:error', message: 'Not your turn.' });
-          sendJson(ws, buildSyncPayload(room, playerId));
+          sendJson(ws, buildSyncPayload(room, playerId, verifiedUid));
           return;
         }
 
@@ -557,7 +662,7 @@ export function attachArcadeRoomServer(httpServer: http.Server, app: express.Exp
         const res = applyArcadeAction(room.state, action);
         if (!res.valid) {
           sendJson(ws, { type: 'room:error', message: 'Illegal move rejected by server.' });
-          sendJson(ws, buildSyncPayload(room, playerId));
+          sendJson(ws, buildSyncPayload(room, playerId, verifiedUid));
           return;
         }
 

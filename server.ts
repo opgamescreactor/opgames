@@ -12,6 +12,7 @@ import { Readable } from 'node:stream';
 import { GoogleGenAI } from '@google/genai';
 import { attachChessRoomServer } from './server/chessRooms.ts';
 import { attachArcadeRoomServer } from './server/arcadeRooms.ts';
+import { attachInviteServer } from './server/inviteServer.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -991,6 +992,7 @@ Example format:
   const httpServer = http.createServer(app);
   attachChessRoomServer(httpServer, app);
   attachArcadeRoomServer(httpServer, app);
+  attachInviteServer(httpServer, app);
 
   const runningUnderTsx =
     process.execArgv.some(a => a.includes('tsx')) ||
