@@ -110,10 +110,12 @@ export const InviteModal: React.FC<InviteModalProps> = ({
     retryTarget?: InviteRecipient;
   } | null>(null);
 
-  const liveFirebaseUid = auth.currentUser && !auth.currentUser.isAnonymous ? auth.currentUser.uid : '';
-  const myUid = liveFirebaseUid || (isSignedIn && user?.uid && isValidInviteTargetUid(user.uid) ? user.uid : '');
+  const liveFirebaseUid = auth.currentUser?.uid && isValidInviteTargetUid(auth.currentUser.uid)
+    ? auth.currentUser.uid
+    : '';
+  const myUid = liveFirebaseUid || (user?.uid && isValidInviteTargetUid(user.uid) ? user.uid : '');
   const isFirebaseAuthenticated = Boolean(
-    liveFirebaseUid || (isSignedIn && user?.uid && !user.isAnonymous && isValidInviteTargetUid(user.uid))
+    liveFirebaseUid || (isSignedIn && user?.uid && isValidInviteTargetUid(user.uid))
   );
   const myDisplayName =
     profile?.displayName || user?.displayName || 'Player';
@@ -415,8 +417,8 @@ export const InviteModal: React.FC<InviteModalProps> = ({
                 >
                   {isRefreshingAuth
                     ? 'Refreshing sign-in...'
-                    : user && !user.isAnonymous
-                    ? 'Refresh Sign-In & Retry'
+                    : user?.uid
+                    ? 'Sign in / Refresh & Retry'
                     : 'Sign in with Google'}
                 </button>
               )}

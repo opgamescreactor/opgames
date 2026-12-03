@@ -633,6 +633,8 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
         if (roomOpSeqRef.current !== opSeq) return;
         if (isFirestoreQuotaError(err) || isFirestoreQuotaCooldownActive()) {
           markFirestoreQuotaCooldown();
+        }
+        if (!(err instanceof ArcadeAuthRequiredError)) {
           const supported = await checkSameOriginServerSupported(false);
           if (supported && roomOpSeqRef.current === opSeq) {
             connectAndSendWs({
@@ -651,10 +653,6 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
           setOnlineAuthNeeded(true);
           setOnlineError(err.message);
         } else {
-          if (isFirestorePermissionError(err)) {
-            pendingAuthActionRef.current = { kind: 'create' };
-            setOnlineAuthNeeded(true);
-          }
           setOnlineError(formatFriendlyFirestoreError(err, 'Failed to create room.'));
         }
       }
@@ -688,6 +686,8 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
         if (roomOpSeqRef.current !== opSeq) return;
         if (isFirestoreQuotaError(err) || isFirestoreQuotaCooldownActive()) {
           markFirestoreQuotaCooldown();
+        }
+        if (!(err instanceof ArcadeAuthRequiredError)) {
           const supported = await checkSameOriginServerSupported(false);
           if (supported && roomOpSeqRef.current === opSeq) {
             connectAndSendWs({
@@ -705,10 +705,6 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
           setOnlineAuthNeeded(true);
           setOnlineError(err.message);
         } else {
-          if (isFirestorePermissionError(err)) {
-            pendingAuthActionRef.current = { kind: 'join', code: cleanCode };
-            setOnlineAuthNeeded(true);
-          }
           setTrackedArcadeRoom(null);
           setOnlineError(formatFriendlyFirestoreError(err, `Could not join room "${cleanCode}".`));
         }

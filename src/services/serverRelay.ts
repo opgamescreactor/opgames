@@ -1,5 +1,12 @@
 import { auth, waitForAuthReady } from './firebase';
-import type { ChatProfile } from './chatService';
+import type {
+  ChatMessage,
+  ChatProfile,
+  ChatThread,
+  GroupChat,
+  GroupMemberSummary,
+  GroupMessage
+} from './chatService';
 import type {
   GameInvite,
   InviteGameKind,
@@ -40,6 +47,8 @@ export interface ServerGameInviteDto {
 export interface ServerInviteSnapshot {
   players: ChatProfile[];
   invites: GameInvite[];
+  groups: GroupChat[];
+  threads: ChatThread[];
 }
 
 let cachedServerSupported: boolean | null = null;
@@ -125,6 +134,21 @@ export async function getCurrentFirebaseIdToken(forceRefresh = false): Promise<s
   }
 }
 
+export class ServerAuthError extends Error {
+  status = 401;
+  constructor(message: string) {
+    super(message);
+    this.name = 'ServerAuthError';
+  }
+}
+
+export function isServerAuthError(err: unknown): boolean {
+  if (!err) return false;
+  if (err instanceof ServerAuthError) return true;
+  if (typeof err === 'object' && (err as { status?: unknown }).status === 401) return true;
+  return false;
+}
+
 async function authedJsonFetch<T = Record<string, unknown>>(
   url: string,
   init: RequestInit = {}
@@ -135,7 +159,7 @@ async function authedJsonFetch<T = Record<string, unknown>>(
 
   let token = await getCurrentFirebaseIdToken(false);
   if (!token) {
-    throw new Error('Sign in with Google or Firebase first to continue.');
+    throw new ServerAuthError('Sign in with Google or Firebase first to continue.');
   }
 
   const perform = async (bearer: string) =>
@@ -169,6 +193,9 @@ async function authedJsonFetch<T = Record<string, unknown>>(
   cachedServerCheckedAt = Date.now();
 
   const data = (await res.json()) as T & { ok?: boolean; error?: string };
+  if (res.status === 401) {
+    throw new ServerAuthError(data?.error || 'Your session expired — please sign in again.');
+  }
   if (!res.ok || data?.ok === false) {
     throw new Error(data?.error || `Server request failed (${res.status}).`);
   }
@@ -218,6 +245,8 @@ export async function sendServerHeartbeat(params: {
     uid: string;
     players?: ServerOnlinePlayerDto[];
     invites?: ServerGameInviteDto[];
+    groups?: GroupChat[];
+    threads?: ChatThread[];
   }>('/api/invites/heartbeat', {
     method: 'POST',
     body: JSON.stringify({
@@ -234,7 +263,9 @@ export async function sendServerHeartbeat(params: {
       : [],
     invites: Array.isArray(data.invites)
       ? data.invites.map(mapServerInviteToGameInvite)
-      : []
+      : [],
+    groups: Array.isArray(data.groups) ? data.groups : [],
+    threads: Array.isArray(data.threads) ? data.threads : []
   };
 }
 
@@ -244,6 +275,8 @@ export async function fetchServerInviteState(): Promise<ServerInviteSnapshot> {
     uid: string;
     players?: ServerOnlinePlayerDto[];
     invites?: ServerGameInviteDto[];
+    groups?: GroupChat[];
+    threads?: ChatThread[];
   }>('/api/invites/state', {
     method: 'GET'
   });
@@ -254,7 +287,9 @@ export async function fetchServerInviteState(): Promise<ServerInviteSnapshot> {
       : [],
     invites: Array.isArray(data.invites)
       ? data.invites.map(mapServerInviteToGameInvite)
-      : []
+      : [],
+    groups: Array.isArray(data.groups) ? data.groups : [],
+    threads: Array.isArray(data.threads) ? data.threads : []
   };
 }
 
@@ -458,6 +493,195 @@ export async function checkServerArcadeRoomExists(code: string): Promise<{
   }
 }
 
+// ======================= GROUP CHAT & DIRECT CHAT SERVER RELAY =======================
+
+const serverGroupMessageListeners = new Map<string, Set<(msg: GroupMessage) => void>>();
+const serverDirectMessageListeners = new Map<string, Set<(msg: ChatMessage) => void>>();
+
+export function subscribeServerGroupMessages(
+  groupId: string,
+  onMessage: (msg: GroupMessage) => void
+): () => void {
+  if (!groupId) return () => {};
+  let set = serverGroupMessageListeners.get(groupId);
+  if (!set) {
+    set = new Set();
+    serverGroupMessageListeners.set(groupId, set);
+  }
+  set.add(onMessage);
+  return () => {
+    const curr = serverGroupMessageListeners.get(groupId);
+    if (curr) {
+      curr.delete(onMessage);
+      if (curr.size === 0) serverGroupMessageListeners.delete(groupId);
+    }
+  };
+}
+
+export function subscribeServerDirectMessages(
+  threadId: string,
+  onMessage: (msg: ChatMessage) => void
+): () => void {
+  if (!threadId) return () => {};
+  let set = serverDirectMessageListeners.get(threadId);
+  if (!set) {
+    set = new Set();
+    serverDirectMessageListeners.set(threadId, set);
+  }
+  set.add(onMessage);
+  return () => {
+    const curr = serverDirectMessageListeners.get(threadId);
+    if (curr) {
+      curr.delete(onMessage);
+      if (curr.size === 0) serverDirectMessageListeners.delete(threadId);
+    }
+  };
+}
+
+export async function fetchServerGroups(): Promise<GroupChat[]> {
+  const data = await authedJsonFetch<{ ok: boolean; groups?: GroupChat[] }>('/api/groups/list', {
+    method: 'GET'
+  });
+  return Array.isArray(data.groups) ? data.groups : [];
+}
+
+export async function createServerGroupChat(params: {
+  id?: string;
+  creator: GroupMemberSummary;
+  name: string;
+  avatarEmoji?: string;
+  invitedMembers: GroupMemberSummary[];
+  lastMessageText?: string;
+}): Promise<GroupChat> {
+  const data = await authedJsonFetch<{ ok: boolean; group: GroupChat }>('/api/groups/create', {
+    method: 'POST',
+    body: JSON.stringify(params)
+  });
+  return data.group;
+}
+
+export async function fetchServerGroupMessages(groupId: string): Promise<GroupMessage[]> {
+  if (!groupId) return [];
+  const data = await authedJsonFetch<{ ok: boolean; messages?: GroupMessage[] }>(
+    `/api/groups/${encodeURIComponent(groupId)}/messages`,
+    { method: 'GET' }
+  );
+  return Array.isArray(data.messages) ? data.messages : [];
+}
+
+export async function sendServerGroupMessage(params: {
+  groupId: string;
+  senderName: string;
+  senderAvatarId: string;
+  memberUids: string[];
+  members?: GroupMemberSummary[];
+  groupName?: string;
+  groupEmoji?: string;
+  text: string;
+  inviteGameKind?: 'chess' | 'arcade' | null;
+  inviteGameType?: string | null;
+  inviteGameTitle?: string | null;
+  inviteRoomCode?: string | null;
+  clientMessageId?: string;
+}): Promise<{ message: GroupMessage; group: GroupChat }> {
+  const data = await authedJsonFetch<{ ok: boolean; message: GroupMessage; group: GroupChat }>(
+    `/api/groups/${encodeURIComponent(params.groupId)}/messages`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        senderName: params.senderName,
+        senderAvatarId: params.senderAvatarId,
+        memberUids: params.memberUids,
+        members: params.members,
+        groupName: params.groupName,
+        groupEmoji: params.groupEmoji,
+        text: params.text,
+        inviteGameKind: params.inviteGameKind,
+        inviteGameType: params.inviteGameType,
+        inviteGameTitle: params.inviteGameTitle,
+        inviteRoomCode: params.inviteRoomCode,
+        clientMessageId: params.clientMessageId
+      })
+    }
+  );
+  return { message: data.message, group: data.group };
+}
+
+export async function addServerGroupMembers(
+  groupId: string,
+  members: GroupMemberSummary[],
+  actorName?: string
+): Promise<GroupMemberSummary[]> {
+  const data = await authedJsonFetch<{ ok: boolean; members?: GroupMemberSummary[] }>(
+    `/api/groups/${encodeURIComponent(groupId)}/members`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ members, actorName })
+    }
+  );
+  return Array.isArray(data.members) ? data.members : [];
+}
+
+export async function removeServerGroupMember(
+  groupId: string,
+  removeUid: string
+): Promise<void> {
+  await authedJsonFetch(`/api/groups/${encodeURIComponent(groupId)}/members`, {
+    method: 'POST',
+    body: JSON.stringify({ removeUid })
+  });
+}
+
+export async function renameServerGroupChat(
+  groupId: string,
+  name: string,
+  avatarEmoji: string
+): Promise<GroupChat> {
+  const data = await authedJsonFetch<{ ok: boolean; group: GroupChat }>(
+    `/api/groups/${encodeURIComponent(groupId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ name, avatarEmoji })
+    }
+  );
+  return data.group;
+}
+
+export async function fetchServerDirectMessages(peerUid: string): Promise<ChatMessage[]> {
+  if (!peerUid) return [];
+  const data = await authedJsonFetch<{ ok: boolean; messages?: ChatMessage[] }>(
+    `/api/chats/${encodeURIComponent(peerUid)}/messages`,
+    { method: 'GET' }
+  );
+  return Array.isArray(data.messages) ? data.messages : [];
+}
+
+export async function sendServerDirectMessage(params: {
+  peerUid: string;
+  peerName: string;
+  peerAvatarId: string;
+  senderName: string;
+  senderAvatarId: string;
+  text: string;
+  clientMessageId?: string;
+}): Promise<{ message: ChatMessage; thread: ChatThread }> {
+  const data = await authedJsonFetch<{ ok: boolean; message: ChatMessage; thread: ChatThread }>(
+    `/api/chats/${encodeURIComponent(params.peerUid)}/messages`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        peerName: params.peerName,
+        peerAvatarId: params.peerAvatarId,
+        senderName: params.senderName,
+        senderAvatarId: params.senderAvatarId,
+        text: params.text,
+        clientMessageId: params.clientMessageId
+      })
+    }
+  );
+  return { message: data.message, thread: data.thread };
+}
+
 export function subscribeServerInvitesWs(params: {
   uid: string;
   displayName: string;
@@ -536,6 +760,11 @@ export function subscribeServerInvitesWs(params: {
             type?: string;
             players?: ServerOnlinePlayerDto[];
             invites?: ServerGameInviteDto[];
+            groups?: GroupChat[];
+            threads?: ChatThread[];
+            groupId?: string;
+            threadId?: string;
+            message?: unknown;
           };
           if (msg.type === 'invites:sync') {
             params.onSync({
@@ -544,8 +773,28 @@ export function subscribeServerInvitesWs(params: {
                 : [],
               invites: Array.isArray(msg.invites)
                 ? msg.invites.map(mapServerInviteToGameInvite)
-                : []
+                : [],
+              groups: Array.isArray(msg.groups) ? msg.groups : [],
+              threads: Array.isArray(msg.threads) ? msg.threads : []
             });
+          } else if (msg.type === 'group:message' && msg.groupId && msg.message) {
+            const listeners = serverGroupMessageListeners.get(msg.groupId);
+            if (listeners) {
+              for (const cb of listeners) {
+                try {
+                  cb(msg.message as GroupMessage);
+                } catch {}
+              }
+            }
+          } else if (msg.type === 'chat:message' && msg.threadId && msg.message) {
+            const listeners = serverDirectMessageListeners.get(msg.threadId);
+            if (listeners) {
+              for (const cb of listeners) {
+                try {
+                  cb(msg.message as ChatMessage);
+                } catch {}
+              }
+            }
           } else if (msg.type === 'auth:error' && !retriedAuth) {
             retriedAuth = true;
             void sendAuth(true);

@@ -18,6 +18,7 @@ import {
   db,
   formatFriendlyFirestoreError,
   handleFirestoreError,
+  isFirestoreQuotaCooldownActive,
   isFirestoreQuotaError,
   markFirestoreQuotaCooldown,
   OperationType
@@ -382,6 +383,9 @@ export async function startOrJoinGroupCallRoom(params: {
   if (!myUid || myUid !== params.starterUid) {
     throw new Error('Sign in with Firebase to start or join a group call.');
   }
+  if (params.groupId.startsWith('grp_srv_') || isFirestoreQuotaCooldownActive()) {
+    throw new Error('Group voice/video calls require cloud sync, which is currently in live relay mode.');
+  }
 
   const resolved = await resolveAuthoritativeGroupMembers(params.groupId, params.memberUids);
   const cleanName = clampString(params.groupName || resolved.groupName, 'Group Call', 48);
@@ -571,7 +575,7 @@ export function subscribeGroupCallRoom(
   onUpdate: (room: GroupCallDoc | null) => void,
   onError?: (err: Error) => void
 ): () => void {
-  if (!auth.currentUser?.uid || !groupId) {
+  if (!auth.currentUser?.uid || !groupId || groupId.startsWith('grp_srv_') || isFirestoreQuotaCooldownActive()) {
     onUpdate(null);
     return () => {};
   }
@@ -585,6 +589,10 @@ export function subscribeGroupCallRoom(
         markFirestoreQuotaCooldown();
         return;
       }
+      if (isPermissionDeniedError(err)) {
+        onUpdate(null);
+        return;
+      }
       onError?.(err instanceof Error ? err : new Error(String(err)));
     }
   );
@@ -596,7 +604,13 @@ export function subscribeGroupCallParticipants(
   onUpdate: (participants: GroupCallParticipantDoc[]) => void,
   onError?: (err: Error) => void
 ): () => void {
-  if (!auth.currentUser || auth.currentUser.uid !== myUid || !groupId) {
+  if (
+    !auth.currentUser ||
+    auth.currentUser.uid !== myUid ||
+    !groupId ||
+    groupId.startsWith('grp_srv_') ||
+    isFirestoreQuotaCooldownActive()
+  ) {
     onUpdate([]);
     return () => {};
   }
@@ -620,6 +634,10 @@ export function subscribeGroupCallParticipants(
         markFirestoreQuotaCooldown();
         return;
       }
+      if (isPermissionDeniedError(err)) {
+        onUpdate([]);
+        return;
+      }
       onError?.(err instanceof Error ? err : new Error(String(err)));
     }
   );
@@ -631,7 +649,13 @@ export function subscribeIncomingGroupSignals(
   onAdded: (signal: GroupCallSignalDoc) => void,
   onError?: (err: Error) => void
 ): () => void {
-  if (!auth.currentUser || auth.currentUser.uid !== myUid || !groupId) {
+  if (
+    !auth.currentUser ||
+    auth.currentUser.uid !== myUid ||
+    !groupId ||
+    groupId.startsWith('grp_srv_') ||
+    isFirestoreQuotaCooldownActive()
+  ) {
     return () => {};
   }
   const q = query(
@@ -652,6 +676,9 @@ export function subscribeIncomingGroupSignals(
     (err) => {
       if (isFirestoreQuotaError(err)) {
         markFirestoreQuotaCooldown();
+        return;
+      }
+      if (isPermissionDeniedError(err)) {
         return;
       }
       onError?.(err instanceof Error ? err : new Error(String(err)));

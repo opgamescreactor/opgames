@@ -94,6 +94,7 @@ interface NotificationContextValue {
   refreshDirectoryProfiles: (force?: boolean) => Promise<ChatProfile[]>;
   directThreads: ChatThread[];
   groupChats: GroupChat[];
+  upsertGroupChat: (group: GroupChat) => void;
   allInvites: GameInvite[];
   incomingInvites: GameInvite[];
   outgoingInvites: GameInvite[];
@@ -153,8 +154,10 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
   const [contacts, setContacts] = useState<UserContact[]>([]);
   const [firestoreDirectory, setFirestoreDirectory] = useState<ChatProfile[]>([]);
   const [serverDirectory, setServerDirectory] = useState<ChatProfile[]>([]);
-  const [directThreads, setDirectThreads] = useState<ChatThread[]>([]);
-  const [groupChats, setGroupChats] = useState<GroupChat[]>([]);
+  const [firestoreThreads, setFirestoreThreads] = useState<ChatThread[]>([]);
+  const [serverThreads, setServerThreads] = useState<ChatThread[]>([]);
+  const [firestoreGroups, setFirestoreGroups] = useState<GroupChat[]>([]);
+  const [serverGroups, setServerGroups] = useState<GroupChat[]>([]);
   const [firestoreInvites, setFirestoreInvites] = useState<GameInvite[]>([]);
   const [serverInvites, setServerInvites] = useState<GameInvite[]>([]);
 
@@ -331,6 +334,76 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
     return list;
   }, [firestoreInvites, serverInvites]);
 
+  const directThreads = useMemo<ChatThread[]>(() => {
+    const byId = new Map<string, ChatThread>();
+    for (const t of firestoreThreads) {
+      if (t?.threadId) byId.set(t.threadId, t);
+    }
+    for (const st of serverThreads) {
+      if (!st?.threadId) continue;
+      const prev = byId.get(st.threadId);
+      if (!prev) {
+        byId.set(st.threadId, st);
+      } else {
+        const prevMs = timestampToMs(prev.updatedAt) || timestampToMs(prev.createdAt);
+        const nextMs = timestampToMs(st.updatedAt) || timestampToMs(st.createdAt);
+        if (nextMs >= prevMs) {
+          byId.set(st.threadId, {
+            ...prev,
+            ...st
+          });
+        }
+      }
+    }
+    const list = Array.from(byId.values());
+    list.sort(
+      (a, b) =>
+        (timestampToMs(b.updatedAt) || timestampToMs(b.createdAt)) -
+        (timestampToMs(a.updatedAt) || timestampToMs(a.createdAt))
+    );
+    return list;
+  }, [firestoreThreads, serverThreads]);
+
+  const groupChats = useMemo<GroupChat[]>(() => {
+    const byId = new Map<string, GroupChat>();
+    for (const g of firestoreGroups) {
+      if (g?.id) byId.set(g.id, g);
+    }
+    for (const sg of serverGroups) {
+      if (!sg?.id) continue;
+      const prev = byId.get(sg.id);
+      if (!prev) {
+        byId.set(sg.id, sg);
+      } else {
+        const prevMs = timestampToMs(prev.updatedAt) || timestampToMs(prev.createdAt);
+        const nextMs = timestampToMs(sg.updatedAt) || timestampToMs(sg.createdAt);
+        if (nextMs >= prevMs) {
+          byId.set(sg.id, {
+            ...prev,
+            ...sg,
+            members: sg.members?.length ? sg.members : prev.members,
+            memberUids: sg.memberUids?.length ? sg.memberUids : prev.memberUids
+          });
+        }
+      }
+    }
+    const list = Array.from(byId.values());
+    list.sort(
+      (a, b) =>
+        (timestampToMs(b.updatedAt) || timestampToMs(b.createdAt)) -
+        (timestampToMs(a.updatedAt) || timestampToMs(a.createdAt))
+    );
+    return list;
+  }, [firestoreGroups, serverGroups]);
+
+  const upsertGroupChat = useCallback((group: GroupChat) => {
+    if (!group?.id) return;
+    setServerGroups(prev => {
+      const rest = prev.filter(g => g.id !== group.id);
+      return [group, ...rest];
+    });
+  }, []);
+
   const refreshDirectoryProfiles = useCallback(
     async (force = false): Promise<ChatProfile[]> => {
       if (!isFirebaseReady || !myUid) {
@@ -357,6 +430,8 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
       if (srvSnapshot) {
         setServerDirectory(srvSnapshot.players);
         setServerInvites(srvSnapshot.invites);
+        if (Array.isArray(srvSnapshot.groups)) setServerGroups(srvSnapshot.groups);
+        if (Array.isArray(srvSnapshot.threads)) setServerThreads(srvSnapshot.threads);
       }
       return fsList;
     },
@@ -369,8 +444,10 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
       setContacts([]);
       setFirestoreDirectory([]);
       setServerDirectory([]);
-      setDirectThreads([]);
-      setGroupChats([]);
+      setFirestoreThreads([]);
+      setServerThreads([]);
+      setFirestoreGroups([]);
+      setServerGroups([]);
       setFirestoreInvites([]);
       setServerInvites([]);
       threadsInitializedRef.current = false;
@@ -405,50 +482,7 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
     const unsubThreads = subscribeMyChatThreads(
       myUid,
       (threadList: ChatThread[]) => {
-        setDirectThreads(threadList);
-        if (!threadsInitializedRef.current) {
-          threadsInitializedRef.current = true;
-          for (const t of threadList) {
-            threadVersionMapRef.current.set(t.threadId, timestampToMs(t.updatedAt));
-          }
-          return;
-        }
-
-        for (const t of threadList) {
-          const prevMs = threadVersionMapRef.current.get(t.threadId) || 0;
-          const nextMs = timestampToMs(t.updatedAt) || Date.now();
-          if (nextMs <= prevMs) continue;
-          threadVersionMapRef.current.set(t.threadId, nextMs);
-
-          const senderUid = t.lastMessageSenderUid;
-          if (!senderUid || senderUid === myUid || !t.lastMessageText) continue;
-
-          const viewingSameChat =
-            chatOpenRef.current.isOpen &&
-            chatOpenRef.current.partnerUid === senderUid &&
-            (typeof document === 'undefined' || document.visibilityState === 'visible');
-          if (viewingSameChat) continue;
-
-          const isMeA = t.userAUid === myUid;
-          const senderName = isMeA ? t.userBName : t.userAName;
-          const senderAvatar = isMeA ? t.userBAvatarId : t.userAAvatarId;
-
-          pushToast(
-            {
-              kind: 'chat',
-              title: `${senderName} texted you`,
-              body: t.lastMessageText,
-              avatarId: senderAvatar,
-              chatTarget: {
-                userId: senderUid,
-                displayName: senderName,
-                friendCode: deriveFriendCode(senderUid),
-                avatarId: senderAvatar
-              }
-            },
-            8000
-          );
-        }
+        setFirestoreThreads(threadList);
       },
       handleSubError
     );
@@ -456,41 +490,7 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
     const unsubGroups = subscribeMyGroupChats(
       myUid,
       (groupsList: GroupChat[]) => {
-        setGroupChats(groupsList);
-        if (!groupsInitializedRef.current) {
-          groupsInitializedRef.current = true;
-          for (const g of groupsList) {
-            groupVersionMapRef.current.set(g.id, timestampToMs(g.updatedAt));
-          }
-          return;
-        }
-
-        for (const g of groupsList) {
-          const prevMs = groupVersionMapRef.current.get(g.id) || 0;
-          const nextMs = timestampToMs(g.updatedAt) || Date.now();
-          if (nextMs <= prevMs) continue;
-          groupVersionMapRef.current.set(g.id, nextMs);
-
-          const senderUid = g.lastMessageSenderUid;
-          if (!senderUid || senderUid === myUid || !g.lastMessageText) continue;
-
-          const viewingSameGroup =
-            chatOpenRef.current.isOpen &&
-            chatOpenRef.current.groupId === g.id &&
-            (typeof document === 'undefined' || document.visibilityState === 'visible');
-          if (viewingSameGroup) continue;
-
-          pushToast(
-            {
-              kind: 'chat',
-              title: `${g.name}: ${g.lastMessageSenderName || 'Member'}`,
-              body: g.lastMessageText,
-              emoji: g.avatarEmoji || '🍉',
-              groupId: g.id
-            },
-            8000
-          );
-        }
+        setFirestoreGroups(groupsList);
       },
       handleSubError
     );
@@ -510,9 +510,9 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
       unsubGroups();
       unsubInvites();
     };
-  }, [isFirebaseReady, myUid, pushToast]);
+  }, [isFirebaseReady, myUid]);
 
-  // Parallel server-relay WebSocket + heartbeat sync (zero Firestore reads) so invites work even if daily quota runs out
+  // Parallel server-relay WebSocket + heartbeat sync (zero Firestore reads) so invites, threads & groups work even if daily quota runs out
   useEffect(() => {
     if (!isFirebaseReady || !myUid || !canUseSameOriginServer()) {
       return;
@@ -530,6 +530,8 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
         if (cancelled) return;
         setServerDirectory(snap.players);
         setServerInvites(snap.invites);
+        if (Array.isArray(snap.groups)) setServerGroups(snap.groups);
+        if (Array.isArray(snap.threads)) setServerThreads(snap.threads);
       }
     });
 
@@ -545,6 +547,8 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
           if (cancelled) return;
           setServerDirectory(snap.players);
           setServerInvites(snap.invites);
+          if (Array.isArray(snap.groups)) setServerGroups(snap.groups);
+          if (Array.isArray(snap.threads)) setServerThreads(snap.threads);
         })
         .catch(() => {});
     });
@@ -554,6 +558,97 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
       unsubWs();
     };
   }, [isFirebaseReady, myUid, myDisplayName, myAvatarId]);
+
+  // Surface unread direct message toasts uniformly across Firestore and server relay
+  useEffect(() => {
+    if (!isFirebaseReady || !myUid) return;
+
+    if (!threadsInitializedRef.current) {
+      if (directThreads.length === 0) return;
+      threadsInitializedRef.current = true;
+      for (const t of directThreads) {
+        threadVersionMapRef.current.set(t.threadId, timestampToMs(t.updatedAt) || timestampToMs(t.createdAt));
+      }
+      return;
+    }
+
+    for (const t of directThreads) {
+      const prevMs = threadVersionMapRef.current.get(t.threadId) || 0;
+      const nextMs = timestampToMs(t.updatedAt) || timestampToMs(t.createdAt) || Date.now();
+      if (nextMs <= prevMs) continue;
+      threadVersionMapRef.current.set(t.threadId, nextMs);
+
+      const senderUid = t.lastMessageSenderUid;
+      if (!senderUid || senderUid === myUid || !t.lastMessageText) continue;
+
+      const viewingSameChat =
+        chatOpenRef.current.isOpen &&
+        chatOpenRef.current.partnerUid === senderUid &&
+        (typeof document === 'undefined' || document.visibilityState === 'visible');
+      if (viewingSameChat) continue;
+
+      const isMeA = t.userAUid === myUid;
+      const senderName = isMeA ? t.userBName : t.userAName;
+      const senderAvatar = isMeA ? t.userBAvatarId : t.userAAvatarId;
+
+      pushToast(
+        {
+          kind: 'chat',
+          title: `${senderName} texted you`,
+          body: t.lastMessageText,
+          avatarId: senderAvatar,
+          chatTarget: {
+            userId: senderUid,
+            displayName: senderName,
+            friendCode: deriveFriendCode(senderUid),
+            avatarId: senderAvatar
+          }
+        },
+        8000
+      );
+    }
+  }, [directThreads, isFirebaseReady, myUid, pushToast]);
+
+  // Surface unread group message toasts uniformly across Firestore and server relay
+  useEffect(() => {
+    if (!isFirebaseReady || !myUid) return;
+
+    if (!groupsInitializedRef.current) {
+      if (groupChats.length === 0) return;
+      groupsInitializedRef.current = true;
+      for (const g of groupChats) {
+        groupVersionMapRef.current.set(g.id, timestampToMs(g.updatedAt) || timestampToMs(g.createdAt));
+      }
+      return;
+    }
+
+    for (const g of groupChats) {
+      const prevMs = groupVersionMapRef.current.get(g.id) || 0;
+      const nextMs = timestampToMs(g.updatedAt) || timestampToMs(g.createdAt) || Date.now();
+      if (nextMs <= prevMs) continue;
+      groupVersionMapRef.current.set(g.id, nextMs);
+
+      const senderUid = g.lastMessageSenderUid;
+      if (!senderUid || senderUid === myUid || !g.lastMessageText) continue;
+
+      const viewingSameGroup =
+        chatOpenRef.current.isOpen &&
+        chatOpenRef.current.groupId === g.id &&
+        (typeof document === 'undefined' || document.visibilityState === 'visible');
+      if (viewingSameGroup) continue;
+
+      pushToast(
+        {
+          kind: 'chat',
+          title: `${g.name}: ${g.lastMessageSenderName || 'Member'}`,
+          body: g.lastMessageText,
+          emoji: g.avatarEmoji || '🍉',
+          groupId: g.id
+        },
+        8000
+      );
+    }
+  }, [groupChats, isFirebaseReady, myUid, pushToast]);
 
   // Surface invite arrival/acceptance toasts uniformly across Firestore and server relay
   useEffect(() => {
@@ -884,6 +979,7 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
       refreshDirectoryProfiles,
       directThreads,
       groupChats,
+      upsertGroupChat,
       allInvites: invites,
       incomingInvites,
       outgoingInvites,
@@ -926,6 +1022,7 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
       refreshDirectoryProfiles,
       directThreads,
       groupChats,
+      upsertGroupChat,
       invites,
       incomingInvites,
       outgoingInvites,

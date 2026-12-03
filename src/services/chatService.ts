@@ -25,6 +25,20 @@ import {
   OperationType
 } from './firebase';
 
+import {
+  addServerGroupMembers,
+  checkSameOriginServerSupported,
+  createServerGroupChat,
+  fetchServerDirectMessages,
+  fetchServerGroupMessages,
+  removeServerGroupMember,
+  renameServerGroupChat,
+  sendServerDirectMessage,
+  sendServerGroupMessage,
+  subscribeServerDirectMessages,
+  subscribeServerGroupMessages
+} from './serverRelay';
+
 const CHAT_PROFILES_COLLECTION = 'chatProfiles';
 const CHAT_THREADS_COLLECTION = 'chatThreads';
 const GROUP_CHATS_COLLECTION = 'groupChats';
@@ -37,6 +51,8 @@ const DIRECTORY_STORAGE_KEY = 'owen_dir_cache_v1';
 const CONTACTS_STORAGE_PREFIX = 'owen_contacts_cache_v1_';
 const THREADS_STORAGE_PREFIX = 'owen_threads_cache_v1_';
 const GROUPS_STORAGE_PREFIX = 'owen_groups_cache_v1_';
+const GROUP_MSGS_STORAGE_PREFIX = 'owen_grp_msgs_v1_';
+const THREAD_MSGS_STORAGE_PREFIX = 'owen_thr_msgs_v1_';
 
 function readLocalCache<T>(key: string, fallback: T): T {
   if (typeof window === 'undefined' || !window.localStorage) return fallback;
@@ -500,7 +516,24 @@ export function subscribeMyContacts(
   }
 
   const cacheKey = `${CONTACTS_STORAGE_PREFIX}${myUid}`;
-  const cachedContacts = readLocalCache<UserContact[]>(cacheKey, []);
+  const localExtraKey = `${CONTACTS_STORAGE_PREFIX}local_${myUid}`;
+  const mergeWithLocal = (fsList: UserContact[]): UserContact[] => {
+    const localExtra = readLocalCache<UserContact[]>(localExtraKey, []);
+    const map = new Map<string, UserContact>();
+    for (const c of fsList) {
+      if (c?.contactUid) map.set(c.contactUid, c);
+    }
+    for (const c of localExtra) {
+      if (c?.contactUid && !map.has(c.contactUid)) map.set(c.contactUid, c);
+    }
+    const merged = Array.from(map.values());
+    merged.sort((a, b) =>
+      (a.nickname || a.displayName || '').localeCompare(b.nickname || b.displayName || '')
+    );
+    return merged;
+  };
+
+  const cachedContacts = mergeWithLocal(readLocalCache<UserContact[]>(cacheKey, []));
   if (cachedContacts.length > 0) {
     onUpdate(cachedContacts);
   }
@@ -516,11 +549,8 @@ export function subscribeMyContacts(
     coll,
     (snapshot) => {
       const list = snapshot.docs.map((d) => d.data() as UserContact);
-      list.sort((a, b) =>
-        (a.nickname || a.displayName || '').localeCompare(b.nickname || b.displayName || '')
-      );
       writeLocalCache(cacheKey, list);
-      onUpdate(list);
+      onUpdate(mergeWithLocal(list));
     },
     (err) => {
       if (isFirestoreQuotaError(err)) {
@@ -552,6 +582,28 @@ export async function addFriendContact(
     throw new Error('You cannot add yourself as a friend.');
   }
 
+  const saveLocalContact = () => {
+    const localExtraKey = `${CONTACTS_STORAGE_PREFIX}local_${myUid}`;
+    const existingLocal = readLocalCache<UserContact[]>(localExtraKey, []);
+    const nextEntry: UserContact = {
+      contactUid: target.userId,
+      displayName: sanitizeDisplayName(target.displayName, target.userId),
+      friendCode: target.friendCode || deriveFriendCode(target.userId),
+      avatarId: sanitizeAvatarId(target.avatarId),
+      addedAt: Date.now()
+    };
+    const nextList = [
+      nextEntry,
+      ...existingLocal.filter((c) => c.contactUid !== target.userId)
+    ].slice(0, 50);
+    writeLocalCache(localExtraKey, nextList);
+  };
+
+  if (isFirestoreQuotaCooldownActive()) {
+    saveLocalContact();
+    return;
+  }
+
   const path = `users/${myUid}/contacts/${target.userId}`;
   const ref = doc(db, 'users', myUid, 'contacts', target.userId);
 
@@ -572,9 +624,17 @@ export async function addFriendContact(
         addedAt: serverTimestamp()
       });
     }
+    saveLocalContact();
   } catch (err) {
+    if (isFirestoreQuotaError(err)) {
+      markFirestoreQuotaCooldown();
+      saveLocalContact();
+      return;
+    }
     if (isPermissionDeniedError(err)) {
-      handleFirestoreError(err, OperationType.WRITE, path);
+      // Peer may exist on server relay directory without a Firestore profile doc; save locally so friend actions work seamlessly
+      saveLocalContact();
+      return;
     }
     throw err;
   }
@@ -582,11 +642,22 @@ export async function addFriendContact(
 
 export async function removeFriendContact(myUid: string, contactUid: string): Promise<void> {
   if (!auth.currentUser || auth.currentUser.uid !== myUid) return;
+  const localExtraKey = `${CONTACTS_STORAGE_PREFIX}local_${myUid}`;
+  const existingLocal = readLocalCache<UserContact[]>(localExtraKey, []);
+  writeLocalCache(
+    localExtraKey,
+    existingLocal.filter((c) => c.contactUid !== contactUid)
+  );
+  if (isFirestoreQuotaCooldownActive()) return;
   const path = `users/${myUid}/contacts/${contactUid}`;
   const ref = doc(db, 'users', myUid, 'contacts', contactUid);
   try {
     await deleteDoc(ref);
   } catch (err) {
+    if (isFirestoreQuotaError(err)) {
+      markFirestoreQuotaCooldown();
+      return;
+    }
     if (isPermissionDeniedError(err)) {
       handleFirestoreError(err, OperationType.DELETE, path);
     }
@@ -707,11 +778,59 @@ export function subscribeThreadMessages(
   threadId: string,
   myUid: string,
   onUpdate: (messages: ChatMessage[]) => void,
-  onError?: (err: Error) => void
+  onError?: (err: Error) => void,
+  peerUid?: string
 ): Unsubscribe {
   if (!auth.currentUser || auth.currentUser.uid !== myUid || !threadId) {
     onUpdate([]);
     return () => {};
+  }
+
+  const cacheKey = `${THREAD_MSGS_STORAGE_PREFIX}${threadId}`;
+  let fsMsgs: ChatMessage[] = [];
+  let srvMsgs: ChatMessage[] = [];
+
+  const emitMerged = () => {
+    const map = new Map<string, ChatMessage>();
+    for (const m of readLocalCache<ChatMessage[]>(cacheKey, [])) {
+      if (m?.id) map.set(m.id, m);
+    }
+    for (const m of fsMsgs) {
+      if (m?.id) map.set(m.id, m);
+    }
+    for (const m of srvMsgs) {
+      if (m?.id) map.set(m.id, m);
+    }
+    const merged = Array.from(map.values()).sort(
+      (a, b) => timestampToMs(a.createdAt) - timestampToMs(b.createdAt)
+    );
+    writeLocalCache(cacheKey, merged.slice(-80));
+    onUpdate(merged);
+  };
+
+  emitMerged();
+
+  let unsubWs = () => {};
+  if (peerUid) {
+    unsubWs = subscribeServerDirectMessages(threadId, (msg) => {
+      srvMsgs = [...srvMsgs.filter((m) => m.id !== msg.id), msg];
+      emitMerged();
+    });
+    void checkSameOriginServerSupported(false).then((supported) => {
+      if (!supported) return;
+      void fetchServerDirectMessages(peerUid)
+        .then((list) => {
+          srvMsgs = list;
+          emitMerged();
+        })
+        .catch(() => {});
+    });
+  }
+
+  if (isFirestoreQuotaCooldownActive()) {
+    return () => {
+      unsubWs();
+    };
   }
 
   const path = `${CHAT_THREADS_COLLECTION}/${threadId}/messages`;
@@ -721,30 +840,30 @@ export function subscribeThreadMessages(
     limit(60)
   );
 
-  return onSnapshot(
+  const unsubFs = onSnapshot(
     q,
     (snapshot) => {
-      const list = snapshot.docs.map((d) => d.data() as ChatMessage);
-      list.sort((a, b) => timestampToMs(a.createdAt) - timestampToMs(b.createdAt));
-      onUpdate(list);
+      fsMsgs = snapshot.docs.map((d) => d.data() as ChatMessage);
+      emitMerged();
     },
     (err) => {
       if (isFirestoreQuotaError(err)) {
         markFirestoreQuotaCooldown();
-        onError?.(new Error(formatFriendlyFirestoreError(err)));
         return;
       }
       if (isPermissionDeniedError(err)) {
-        try {
-          handleFirestoreError(err, OperationType.LIST, path);
-        } catch (wrapped) {
-          onError?.(wrapped as Error);
-        }
-      } else {
-        onError?.(err instanceof Error ? err : new Error(String(err)));
+        // Server relay subscription stays active; avoid breaking UI on missing Firestore thread doc
+        console.warn('Firestore direct messages fallback:', path, err);
+        return;
       }
+      onError?.(err instanceof Error ? err : new Error(String(err)));
     }
   );
+
+  return () => {
+    unsubFs();
+    unsubWs();
+  };
 }
 
 export async function openOrCreateDirectThread(params: {
@@ -760,11 +879,10 @@ export async function openOrCreateDirectThread(params: {
   }
 
   const meta = getCanonicalThreadMeta(myProfile.userId, targetProfile.userId);
-  if (knownExistingThreads.has(meta.threadId)) {
+  if (knownExistingThreads.has(meta.threadId) || isFirestoreQuotaCooldownActive()) {
     return meta.threadId;
   }
 
-  const path = `${CHAT_THREADS_COLLECTION}/${meta.threadId}`;
   const threadRef = doc(db, CHAT_THREADS_COLLECTION, meta.threadId);
 
   const isMeA = meta.userAUid === myProfile.userId;
@@ -792,8 +910,16 @@ export async function openOrCreateDirectThread(params: {
     knownExistingThreads.add(meta.threadId);
     return meta.threadId;
   } catch (err) {
+    if (isFirestoreQuotaError(err)) {
+      markFirestoreQuotaCooldown();
+      return meta.threadId;
+    }
     if (isPermissionDeniedError(err)) {
-      handleFirestoreError(err, OperationType.WRITE, path);
+      // Peer may only be registered on the live server directory; direct messages still deliver via server relay
+      if (await checkSameOriginServerSupported(false)) {
+        return meta.threadId;
+      }
+      handleFirestoreError(err, OperationType.WRITE, `${CHAT_THREADS_COLLECTION}/${meta.threadId}`);
     }
     throw err;
   }
@@ -830,6 +956,23 @@ export async function sendDirectMessage(params: {
   const userBName = sanitizeDisplayName(userB.displayName, meta.userBUid);
   const userAAvatarId = sanitizeAvatarId(userA.avatarId);
   const userBAvatarId = sanitizeAvatarId(userB.avatarId);
+
+  const sendViaServer = async () => {
+    await sendServerDirectMessage({
+      peerUid: targetProfile.userId,
+      peerName: sanitizeDisplayName(targetProfile.displayName, targetProfile.userId),
+      peerAvatarId: sanitizeAvatarId(targetProfile.avatarId),
+      senderName: sanitizeDisplayName(myProfile.displayName, myProfile.userId),
+      senderAvatarId: sanitizeAvatarId(myProfile.avatarId),
+      text: cleanText,
+      clientMessageId: messageId
+    });
+    return messageId;
+  };
+
+  if (isFirestoreQuotaCooldownActive()) {
+    return await sendViaServer();
+  }
 
   const messagePayload = {
     id: messageId,
@@ -899,22 +1042,31 @@ export async function sendDirectMessage(params: {
     if (knownExistingThreads.has(meta.threadId)) {
       try {
         await commitAsUpdate();
-        return messageId;
       } catch (err) {
         const code = (err as { code?: string } | null)?.code;
         if (code === 'not-found') {
           knownExistingThreads.delete(meta.threadId);
           await commitWithExistenceCheck();
-          return messageId;
+        } else {
+          throw err;
         }
-        throw err;
       }
+    } else {
+      await commitWithExistenceCheck();
     }
 
-    await commitWithExistenceCheck();
+    // Best-effort mirror to live server relay so peers on server relay also get instant delivery
+    void sendViaServer().catch(() => {});
     return messageId;
   } catch (err) {
+    if (isFirestoreQuotaError(err)) {
+      markFirestoreQuotaCooldown();
+      return await sendViaServer();
+    }
     if (isPermissionDeniedError(err)) {
+      if (await checkSameOriginServerSupported(false)) {
+        return await sendViaServer();
+      }
       handleFirestoreError(err, OperationType.WRITE, path);
     }
     throw err;
@@ -972,11 +1124,26 @@ export async function createGroupChat(params: {
     throw new Error('Select at least 1 other friend or online player to start a group.');
   }
 
+  const creatorName = sanitizeDisplayName(params.creator.displayName, params.creator.uid);
+
+  const createViaServer = async (idOverride?: string) =>
+    createServerGroupChat({
+      id: idOverride,
+      creator: members[0],
+      name: cleanName,
+      avatarEmoji: cleanEmoji,
+      invitedMembers: members.slice(1),
+      lastMessageText: `${creatorName} created the group`
+    });
+
+  if (isFirestoreQuotaCooldownActive()) {
+    return await createViaServer();
+  }
+
   const groupId = createGroupChatId();
   const groupRef = doc(db, GROUP_CHATS_COLLECTION, groupId);
   const path = `${GROUP_CHATS_COLLECTION}/${groupId}`;
 
-  const creatorName = sanitizeDisplayName(params.creator.displayName, params.creator.uid);
   const payload = {
     id: groupId,
     name: cleanName,
@@ -994,13 +1161,22 @@ export async function createGroupChat(params: {
   try {
     await setDoc(groupRef, payload);
     knownExistingGroups.add(groupId);
+    // Best-effort mirror so members connected over server relay receive it right away
+    void createViaServer(groupId).catch(() => {});
     return {
       ...payload,
       createdAt: Date.now(),
       updatedAt: Date.now()
     };
   } catch (err) {
+    if (isFirestoreQuotaError(err)) {
+      markFirestoreQuotaCooldown();
+      return await createViaServer();
+    }
     if (isPermissionDeniedError(err)) {
+      if (await checkSameOriginServerSupported(false)) {
+        return await createViaServer();
+      }
       handleFirestoreError(err, OperationType.CREATE, path);
     }
     throw err;
@@ -1023,7 +1199,7 @@ export function subscribeMyGroupChats(
     onUpdate(cachedGroups);
   }
   if (isFirestoreQuotaCooldownActive()) {
-    onError?.(new Error('Daily cloud database quota reached — showing cached groups.'));
+    onError?.(new Error('Daily cloud database quota reached — showing live server & cached groups.'));
     return () => {};
   }
 
@@ -1048,7 +1224,6 @@ export function subscribeMyGroupChats(
     (err) => {
       if (isFirestoreQuotaError(err)) {
         markFirestoreQuotaCooldown();
-        onError?.(new Error(formatFriendlyFirestoreError(err)));
         return;
       }
       if (isPermissionDeniedError(err)) {
@@ -1075,6 +1250,51 @@ export function subscribeGroupMessages(
     return () => {};
   }
 
+  const cacheKey = `${GROUP_MSGS_STORAGE_PREFIX}${groupId}`;
+  let fsMsgs: GroupMessage[] = [];
+  let srvMsgs: GroupMessage[] = [];
+
+  const emitMerged = () => {
+    const map = new Map<string, GroupMessage>();
+    for (const m of readLocalCache<GroupMessage[]>(cacheKey, [])) {
+      if (m?.id) map.set(m.id, m);
+    }
+    for (const m of fsMsgs) {
+      if (m?.id) map.set(m.id, m);
+    }
+    for (const m of srvMsgs) {
+      if (m?.id) map.set(m.id, m);
+    }
+    const merged = Array.from(map.values()).sort(
+      (a, b) => timestampToMs(a.createdAt) - timestampToMs(b.createdAt)
+    );
+    writeLocalCache(cacheKey, merged.slice(-80));
+    onUpdate(merged);
+  };
+
+  emitMerged();
+
+  const unsubWs = subscribeServerGroupMessages(groupId, (msg) => {
+    srvMsgs = [...srvMsgs.filter((m) => m.id !== msg.id), msg];
+    emitMerged();
+  });
+
+  void checkSameOriginServerSupported(false).then((supported) => {
+    if (!supported) return;
+    void fetchServerGroupMessages(groupId)
+      .then((list) => {
+        srvMsgs = list;
+        emitMerged();
+      })
+      .catch(() => {});
+  });
+
+  if (groupId.startsWith('grp_srv_') || isFirestoreQuotaCooldownActive()) {
+    return () => {
+      unsubWs();
+    };
+  }
+
   const path = `${GROUP_CHATS_COLLECTION}/${groupId}/messages`;
   const q = query(
     collection(db, GROUP_CHATS_COLLECTION, groupId, 'messages'),
@@ -1082,34 +1302,36 @@ export function subscribeGroupMessages(
     limit(60)
   );
 
-  return onSnapshot(
+  const unsubFs = onSnapshot(
     q,
     (snapshot) => {
-      const list = snapshot.docs.map((d) => d.data() as GroupMessage);
-      list.sort((a, b) => timestampToMs(a.createdAt) - timestampToMs(b.createdAt));
-      onUpdate(list);
+      fsMsgs = snapshot.docs.map((d) => d.data() as GroupMessage);
+      emitMerged();
     },
     (err) => {
       if (isFirestoreQuotaError(err)) {
         markFirestoreQuotaCooldown();
-        onError?.(new Error(formatFriendlyFirestoreError(err)));
         return;
       }
       if (isPermissionDeniedError(err)) {
-        try {
-          handleFirestoreError(err, OperationType.LIST, path);
-        } catch (wrapped) {
-          onError?.(wrapped as Error);
-        }
-      } else {
-        onError?.(err instanceof Error ? err : new Error(String(err)));
+        console.warn('Firestore group messages fallback:', path, err);
+        return;
       }
+      onError?.(err instanceof Error ? err : new Error(String(err)));
     }
   );
+
+  return () => {
+    unsubFs();
+    unsubWs();
+  };
 }
 
 export async function sendGroupMessage(params: {
   groupId: string;
+  groupName?: string;
+  groupEmoji?: string;
+  members?: GroupMemberSummary[];
   myProfile: Pick<ChatProfile, 'userId' | 'displayName' | 'avatarId'>;
   memberUids: string[];
   text: string;
@@ -1126,17 +1348,40 @@ export async function sendGroupMessage(params: {
     throw new Error('Sign in to Firebase first to send group messages.');
   }
 
-  const groupRef = doc(db, GROUP_CHATS_COLLECTION, params.groupId);
   const messageId = params.clientMessageId || createChatMessageId();
-  const messageRef = doc(db, GROUP_CHATS_COLLECTION, params.groupId, 'messages', messageId);
-  const path = `${GROUP_CHATS_COLLECTION}/${params.groupId}/messages/${messageId}`;
-
   const senderName = sanitizeDisplayName(params.myProfile.displayName, params.myProfile.userId);
   const senderAvatarId = sanitizeAvatarId(params.myProfile.avatarId);
-  const previewText = cleanText.slice(0, 300);
   const cleanRoomCode = params.inviteRoomCode
     ? String(params.inviteRoomCode).trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8) || null
     : null;
+
+  const sendViaServer = async () => {
+    await sendServerGroupMessage({
+      groupId: params.groupId,
+      senderName,
+      senderAvatarId,
+      memberUids: params.memberUids,
+      members: params.members,
+      groupName: params.groupName,
+      groupEmoji: params.groupEmoji,
+      text: cleanText,
+      inviteGameKind: params.inviteGameKind,
+      inviteGameType: params.inviteGameType,
+      inviteGameTitle: params.inviteGameTitle,
+      inviteRoomCode: cleanRoomCode,
+      clientMessageId: messageId
+    });
+    return messageId;
+  };
+
+  if (params.groupId.startsWith('grp_srv_') || isFirestoreQuotaCooldownActive()) {
+    return await sendViaServer();
+  }
+
+  const groupRef = doc(db, GROUP_CHATS_COLLECTION, params.groupId);
+  const messageRef = doc(db, GROUP_CHATS_COLLECTION, params.groupId, 'messages', messageId);
+  const path = `${GROUP_CHATS_COLLECTION}/${params.groupId}/messages/${messageId}`;
+  const previewText = cleanText.slice(0, 300);
 
   const commitBatchWithMemberUids = async (targetMemberUids: string[]) => {
     const batch = writeBatch(db);
@@ -1166,8 +1411,14 @@ export async function sendGroupMessage(params: {
   try {
     await commitBatchWithMemberUids(params.memberUids);
     knownExistingGroups.add(params.groupId);
+    // Best-effort mirror to live server relay
+    void sendViaServer().catch(() => {});
     return messageId;
   } catch (err) {
+    if (isFirestoreQuotaError(err)) {
+      markFirestoreQuotaCooldown();
+      return await sendViaServer();
+    }
     if (isPermissionDeniedError(err)) {
       // Roster may have changed right before send; re-read fresh memberUids once and retry
       try {
@@ -1177,14 +1428,18 @@ export async function sendGroupMessage(params: {
           if (Array.isArray(fresh.memberUids) && fresh.memberUids.includes(params.myProfile.userId)) {
             await commitBatchWithMemberUids(fresh.memberUids);
             knownExistingGroups.add(params.groupId);
+            void sendViaServer().catch(() => {});
             return messageId;
           }
         }
       } catch (retryErr) {
-        if (isPermissionDeniedError(retryErr)) {
-          handleFirestoreError(retryErr, OperationType.WRITE, path);
+        if (isFirestoreQuotaError(retryErr)) {
+          markFirestoreQuotaCooldown();
+          return await sendViaServer();
         }
-        throw retryErr;
+      }
+      if (await checkSameOriginServerSupported(false)) {
+        return await sendViaServer();
       }
       handleFirestoreError(err, OperationType.WRITE, path);
     }
@@ -1199,12 +1454,19 @@ export async function addMembersToGroupChat(
 ): Promise<GroupMemberSummary[]> {
   const myUid = auth.currentUser?.uid;
   if (!myUid) throw new Error('Sign in first to update group members.');
+
+  if (groupId.startsWith('grp_srv_') || isFirestoreQuotaCooldownActive()) {
+    return await addServerGroupMembers(groupId, newMembers, actorName);
+  }
+
   const groupRef = doc(db, GROUP_CHATS_COLLECTION, groupId);
   const path = `${GROUP_CHATS_COLLECTION}/${groupId}`;
 
   try {
     const snap = await getDoc(groupRef);
-    if (!snap.exists()) throw new Error('Group chat no longer exists.');
+    if (!snap.exists()) {
+      return await addServerGroupMembers(groupId, newMembers, actorName);
+    }
     const current = snap.data() as GroupChat;
     const { members, memberUids } = sanitizeGroupMembers([...(current.members || []), ...newMembers]);
     if (members.length > 12) {
@@ -1224,9 +1486,17 @@ export async function addMembersToGroupChat(
         : {}),
       updatedAt: serverTimestamp()
     });
+    void addServerGroupMembers(groupId, newMembers, actorName).catch(() => {});
     return members;
   } catch (err) {
+    if (isFirestoreQuotaError(err)) {
+      markFirestoreQuotaCooldown();
+      return await addServerGroupMembers(groupId, newMembers, actorName);
+    }
     if (isPermissionDeniedError(err)) {
+      if (await checkSameOriginServerSupported(false)) {
+        return await addServerGroupMembers(groupId, newMembers, actorName);
+      }
       handleFirestoreError(err, OperationType.UPDATE, path);
     }
     throw err;
@@ -1239,17 +1509,27 @@ export async function removeMemberFromGroupChat(
 ): Promise<void> {
   const myUid = auth.currentUser?.uid;
   if (!myUid) throw new Error('Sign in first to update group members.');
+
+  if (groupId.startsWith('grp_srv_') || isFirestoreQuotaCooldownActive()) {
+    await removeServerGroupMember(groupId, targetUid);
+    return;
+  }
+
   const groupRef = doc(db, GROUP_CHATS_COLLECTION, groupId);
   const path = `${GROUP_CHATS_COLLECTION}/${groupId}`;
 
   try {
     const snap = await getDoc(groupRef);
-    if (!snap.exists()) return;
+    if (!snap.exists()) {
+      await removeServerGroupMember(groupId, targetUid).catch(() => {});
+      return;
+    }
     const current = snap.data() as GroupChat;
     const nextMembers = (current.members || []).filter((m) => m.uid !== targetUid);
     if (nextMembers.length === 0) {
       await deleteDoc(groupRef);
       knownExistingGroups.delete(groupId);
+      void removeServerGroupMember(groupId, targetUid).catch(() => {});
       return;
     }
     await updateDoc(groupRef, {
@@ -1257,8 +1537,18 @@ export async function removeMemberFromGroupChat(
       memberUids: nextMembers.map((m) => m.uid),
       updatedAt: serverTimestamp()
     });
+    void removeServerGroupMember(groupId, targetUid).catch(() => {});
   } catch (err) {
+    if (isFirestoreQuotaError(err)) {
+      markFirestoreQuotaCooldown();
+      await removeServerGroupMember(groupId, targetUid);
+      return;
+    }
     if (isPermissionDeniedError(err)) {
+      if (await checkSameOriginServerSupported(false)) {
+        await removeServerGroupMember(groupId, targetUid);
+        return;
+      }
       handleFirestoreError(err, OperationType.UPDATE, path);
     }
     throw err;
@@ -1279,6 +1569,12 @@ export async function renameGroupChat(
   const cleanName = String(name || '').trim().slice(0, 48);
   if (!cleanName) throw new Error('Group name cannot be empty.');
   const cleanEmoji = String(avatarEmoji || '🍉').trim().slice(0, 16) || '🍉';
+
+  if (groupId.startsWith('grp_srv_') || isFirestoreQuotaCooldownActive()) {
+    await renameServerGroupChat(groupId, cleanName, cleanEmoji);
+    return;
+  }
+
   const groupRef = doc(db, GROUP_CHATS_COLLECTION, groupId);
   try {
     await updateDoc(groupRef, {
@@ -1286,8 +1582,18 @@ export async function renameGroupChat(
       avatarEmoji: cleanEmoji,
       updatedAt: serverTimestamp()
     });
+    void renameServerGroupChat(groupId, cleanName, cleanEmoji).catch(() => {});
   } catch (err) {
+    if (isFirestoreQuotaError(err)) {
+      markFirestoreQuotaCooldown();
+      await renameServerGroupChat(groupId, cleanName, cleanEmoji);
+      return;
+    }
     if (isPermissionDeniedError(err)) {
+      if (await checkSameOriginServerSupported(false)) {
+        await renameServerGroupChat(groupId, cleanName, cleanEmoji);
+        return;
+      }
       handleFirestoreError(err, OperationType.UPDATE, `${GROUP_CHATS_COLLECTION}/${groupId}`);
     }
     throw err;

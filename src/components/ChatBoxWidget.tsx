@@ -110,7 +110,7 @@ function formatFriendlyChatError(raw?: string | null): string | null {
       const parsed = JSON.parse(trimmed);
       const errMsg = typeof parsed?.error === 'string' ? parsed.error : '';
       if (errMsg.toLowerCase().includes('missing or insufficient permissions')) {
-        return 'Chat permissions denied — please refresh or sign out and back in.';
+        return 'Cloud sync unavailable for this chat right now — please retry.';
       }
       if (errMsg) return errMsg;
     } catch {}
@@ -171,6 +171,7 @@ export const ChatBoxWidget: React.FC<ChatBoxWidgetProps> = ({
     refreshDirectoryProfiles,
     directThreads: threads,
     groupChats,
+    upsertGroupChat,
     incomingInvites,
     pendingChatTarget,
     clearPendingChatTarget,
@@ -232,17 +233,26 @@ export const ChatBoxWidget: React.FC<ChatBoxWidgetProps> = ({
   const [groupCallRoomParts, setGroupCallRoomParts] = useState<GroupCallParticipantDoc[]>([]);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const wasActiveGroupPresentRef = useRef<string | null>(null);
 
   const activeGroup = useMemo(
     () => (activeGroupId ? groupChats.find((g) => g.id === activeGroupId) || null : null),
     [groupChats, activeGroupId]
   );
 
-  // Clear activeGroupId if deleted / user left from another tab
+  // Clear activeGroupId only if the user previously saw it loaded and then it was deleted / user left
   useEffect(() => {
-    if (activeGroupId && !groupChats.some((g) => g.id === activeGroupId)) {
+    if (!activeGroupId) {
+      wasActiveGroupPresentRef.current = null;
+      return;
+    }
+    const exists = groupChats.some((g) => g.id === activeGroupId);
+    if (exists) {
+      wasActiveGroupPresentRef.current = activeGroupId;
+    } else if (wasActiveGroupPresentRef.current === activeGroupId) {
       setActiveGroupId(null);
       setShowGroupRoster(false);
+      wasActiveGroupPresentRef.current = null;
     }
   }, [activeGroupId, groupChats]);
 
@@ -298,11 +308,12 @@ export const ChatBoxWidget: React.FC<ChatBoxWidgetProps> = ({
       },
       (err) => {
         setChatError(err.message);
-      }
+      },
+      activePartner?.userId
     );
 
     return () => unsubMsgs();
-  }, [isFirebaseConnected, myUid, activeThreadId]);
+  }, [isFirebaseConnected, myUid, activeThreadId, activePartner?.userId]);
 
   // Subscribe to active group messages & live group call banner
   useEffect(() => {
@@ -621,6 +632,9 @@ export const ChatBoxWidget: React.FC<ChatBoxWidgetProps> = ({
       try {
         await sendGroupMessage({
           groupId: targetGroup.id,
+          groupName: targetGroup.name,
+          groupEmoji: targetGroup.avatarEmoji,
+          members: targetGroup.members,
           myProfile: {
             userId: myUid,
             displayName: myDisplayName,
@@ -629,6 +643,13 @@ export const ChatBoxWidget: React.FC<ChatBoxWidgetProps> = ({
           memberUids: targetGroup.memberUids,
           text: draft,
           clientMessageId
+        });
+        upsertGroupChat({
+          ...targetGroup,
+          lastMessageText: draft.slice(0, 300),
+          lastMessageSenderUid: myUid,
+          lastMessageSenderName: myDisplayName,
+          updatedAt: Date.now()
         });
       } catch (err) {
         setOptimisticGroupMessages((prev) => prev.filter((m) => m.id !== clientMessageId));
@@ -749,6 +770,8 @@ export const ChatBoxWidget: React.FC<ChatBoxWidgetProps> = ({
 
       const result = await sendGroupGameInvite({
         groupId: activeGroup.id,
+        groupName: activeGroup.name,
+        groupEmoji: activeGroup.avatarEmoji,
         memberUids: activeGroup.memberUids,
         recipientTargets,
         gameKind: gameOption.gameKind,
@@ -825,6 +848,7 @@ export const ChatBoxWidget: React.FC<ChatBoxWidgetProps> = ({
         avatarEmoji: groupEmojiDraft,
         invitedMembers: selectedSummaries
       });
+      upsertGroupChat(created);
       setGroupNameDraft('');
       setSelectedGroupMemberUids([]);
       setGroupMemberSearch('');
@@ -850,6 +874,12 @@ export const ChatBoxWidget: React.FC<ChatBoxWidgetProps> = ({
     setChatError(null);
     try {
       await renameGroupChat(activeGroup.id, renameDraft, renameEmojiDraft);
+      upsertGroupChat({
+        ...activeGroup,
+        name: renameDraft.trim() || activeGroup.name,
+        avatarEmoji: renameEmojiDraft || activeGroup.avatarEmoji,
+        updatedAt: Date.now()
+      });
       setChatNotice('Group updated!');
       window.setTimeout(() => setChatNotice(null), 2000);
     } catch (err) {
@@ -864,7 +894,13 @@ export const ChatBoxWidget: React.FC<ChatBoxWidgetProps> = ({
     setIsUpdatingGroup(true);
     setChatError(null);
     try {
-      await addMembersToGroupChat(activeGroup.id, [member], myDisplayName);
+      const nextMembers = await addMembersToGroupChat(activeGroup.id, [member], myDisplayName);
+      upsertGroupChat({
+        ...activeGroup,
+        members: nextMembers,
+        memberUids: nextMembers.map((m) => m.uid),
+        updatedAt: Date.now()
+      });
       setChatNotice(`Added ${member.displayName} to ${activeGroup.name}.`);
       window.setTimeout(() => setChatNotice(null), 2200);
     } catch (err) {

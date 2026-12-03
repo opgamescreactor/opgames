@@ -1225,6 +1225,8 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
       if (roomOpSeqRef.current !== opSeq) return;
       if (isFirestoreQuotaError(err) || isFirestoreQuotaCooldownActive()) {
         markFirestoreQuotaCooldown();
+      }
+      if (!(err instanceof ChessAuthRequiredError)) {
         const supported = await checkSameOriginServerSupported(false);
         if (supported && roomOpSeqRef.current === opSeq) {
           connectAndSendWs({
@@ -1243,10 +1245,6 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
         setOnlineAuthNeeded(true);
         setOnlineError(err.message);
       } else {
-        if (isFirestorePermissionError(err)) {
-          pendingAuthActionRef.current = { kind: 'create' };
-          setOnlineAuthNeeded(true);
-        }
         setOnlineError(
           formatFriendlyFirestoreError(err, 'Failed to create online room.')
         );
@@ -1289,6 +1287,8 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
         if (roomOpSeqRef.current !== opSeq) return;
         if (isFirestoreQuotaError(err) || isFirestoreQuotaCooldownActive()) {
           markFirestoreQuotaCooldown();
+        }
+        if (!(err instanceof ChessAuthRequiredError)) {
           const supported = await checkSameOriginServerSupported(false);
           if (supported && roomOpSeqRef.current === opSeq) {
             connectAndSendWs({
@@ -1306,10 +1306,6 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
           setOnlineAuthNeeded(true);
           setOnlineError(err.message);
         } else {
-          if (isFirestorePermissionError(err)) {
-            pendingAuthActionRef.current = { kind: 'join', code: cleanCode };
-            setOnlineAuthNeeded(true);
-          }
           setTrackedChessRoom(null);
           setOnlineError(
             formatFriendlyFirestoreError(err, `Could not join room "${cleanCode}".`)
