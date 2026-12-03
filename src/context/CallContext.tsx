@@ -8,6 +8,7 @@ import React, {
   useState
 } from 'react';
 import { auth } from '../services/firebase';
+import { CameraFilterId, CameraFilterProcessor } from '../utils/cameraFilters';
 import { useAuth } from './AuthContext';
 import {
   CALL_SESSIONS_COLLECTION,
@@ -89,6 +90,8 @@ interface CallContextValue {
   remoteStream: MediaStream | null;
   isMuted: boolean;
   isCameraOff: boolean;
+  hasVideoTrack: boolean;
+  cameraFilter: CameraFilterId;
   isMinimized: boolean;
   isFullscreen: boolean;
   callError: string | null;
@@ -101,6 +104,7 @@ interface CallContextValue {
   endCall: () => Promise<void>;
   toggleMute: () => void;
   toggleCamera: () => void;
+  setCameraFilter: (filterId: CameraFilterId) => void;
   setMinimized: (val: boolean) => void;
   setFullscreen: (val: boolean) => void;
   toggleFullscreen: () => void;
@@ -136,6 +140,8 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
   const [isMuted, setIsMuted] = useState(false);
   const [isCameraOff, setIsCameraOff] = useState(false);
+  const [hasVideoTrack, setHasVideoTrack] = useState(false);
+  const [cameraFilter, setCameraFilterState] = useState<CameraFilterId>('none');
   const [isMinimized, setIsMinimizedState] = useState(false);
   const [isFullscreen, setIsFullscreenState] = useState(false);
   const [callError, setCallError] = useState<string | null>(null);
@@ -143,7 +149,9 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   // 1v1 WebRTC refs
   const pcRef = useRef<RTCPeerConnection | null>(null);
+  const rawStreamRef = useRef<MediaStream | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null);
+  const filterProcessorRef = useRef<CameraFilterProcessor | null>(null);
   const activeCallIdRef = useRef<string | null>(null);
   const roleRef = useRef<'caller' | 'callee' | null>(null);
   const appliedAnswerRef = useRef(false);
@@ -264,14 +272,28 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
     activeGroupMetaRef.current = { groupName: 'Group Call', memberUids: [] };
     myGroupEpochRef.current = 0;
 
-    if (localStreamRef.current) {
-      localStreamRef.current.getTracks().forEach((t) => {
+    if (filterProcessorRef.current) {
+      filterProcessorRef.current.destroy();
+      filterProcessorRef.current = null;
+    }
+    if (localStreamRef.current && localStreamRef.current !== rawStreamRef.current) {
+      localStreamRef.current.getVideoTracks().forEach((t) => {
         try {
           t.stop();
         } catch {}
       });
-      localStreamRef.current = null;
     }
+    localStreamRef.current = null;
+
+    if (rawStreamRef.current) {
+      rawStreamRef.current.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {}
+      });
+      rawStreamRef.current = null;
+    }
+
     setLocalStream(null);
     setRemoteStream(null);
     appliedAnswerRef.current = false;
@@ -286,6 +308,8 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setCallPhase('idle');
     setIsMuted(false);
     setIsCameraOff(false);
+    setHasVideoTrack(false);
+    setCameraFilterState('none');
     setIsMinimizedState(false);
     setIsFullscreenState(false);
     setElapsedSeconds(0);
@@ -548,10 +572,13 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       try {
         const { stream, videoEnabled } = await acquireUserMedia(mode);
+        rawStreamRef.current = stream;
         localStreamRef.current = stream;
         setLocalStream(stream);
         setIsMuted(false);
         setIsCameraOff(!videoEnabled);
+        setHasVideoTrack(stream.getVideoTracks().length > 0);
+        setCameraFilterState('none');
         setIsMinimizedState(false);
         setIsFullscreenState(false);
 
@@ -782,10 +809,13 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       try {
         const { stream, videoEnabled } = await acquireUserMedia(mode);
+        rawStreamRef.current = stream;
         localStreamRef.current = stream;
         setLocalStream(stream);
         setIsMuted(false);
         setIsCameraOff(!videoEnabled);
+        setHasVideoTrack(stream.getVideoTracks().length > 0);
+        setCameraFilterState('none');
         setIsMinimizedState(false);
         setIsFullscreenState(false);
 
@@ -924,10 +954,13 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const mediaMode: CallMediaMode = modeOverride || target.mode;
       try {
         const { stream, videoEnabled } = await acquireUserMedia(mediaMode);
+        rawStreamRef.current = stream;
         localStreamRef.current = stream;
         setLocalStream(stream);
         setIsMuted(false);
         setIsCameraOff(!videoEnabled);
+        setHasVideoTrack(stream.getVideoTracks().length > 0);
+        setCameraFilterState('none');
         setIsMinimizedState(false);
         setIsFullscreenState(false);
 
@@ -988,14 +1021,99 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   }, [cleanupPeerResources, myUid]);
 
+  const replaceOutgoingVideoTrack = useCallback((nextVideoTrack: MediaStreamTrack | null) => {
+    if (!nextVideoTrack) return;
+    const replaceOnPeer = (pc: RTCPeerConnection | null) => {
+      if (!pc || pc.connectionState === 'closed') return;
+      const sender =
+        pc.getSenders().find((s) => s.track?.kind === 'video') ||
+        pc.getTransceivers().find((tr) => tr.receiver?.track?.kind === 'video')?.sender ||
+        null;
+      if (sender) {
+        void sender.replaceTrack(nextVideoTrack).catch(() => {});
+      }
+    };
+    replaceOnPeer(pcRef.current);
+    meshPeersRef.current.forEach((entry) => {
+      replaceOnPeer(entry.pc);
+    });
+  }, []);
+
+  const setCameraFilter = useCallback(
+    (filterId: CameraFilterId) => {
+      const raw = rawStreamRef.current;
+      if (!raw || raw.getVideoTracks().length === 0) return;
+
+      // Picking a filter automatically turns camera back on so user & peers see it immediately
+      if (filterId !== 'none' && isCameraOffRef.current) {
+        raw.getVideoTracks().forEach((t) => {
+          t.enabled = true;
+        });
+        setIsCameraOff(false);
+        if (activeGroupIdRef.current && myUid) {
+          void updateGroupCallParticipantMedia({
+            groupId: activeGroupIdRef.current,
+            uid: myUid,
+            groupMemberUids: activeGroupMetaRef.current.memberUids,
+            muted: isMutedRef.current,
+            cameraOn: true
+          });
+        }
+      }
+
+      setCameraFilterState(filterId);
+
+      if (filterId === 'none') {
+        if (filterProcessorRef.current) {
+          filterProcessorRef.current.destroy();
+          filterProcessorRef.current = null;
+        }
+        localStreamRef.current = raw;
+        setLocalStream(raw);
+        replaceOutgoingVideoTrack(raw.getVideoTracks()[0] || null);
+        return;
+      }
+
+      try {
+        if (filterProcessorRef.current) {
+          filterProcessorRef.current.setFilter(filterId);
+          const procStream = filterProcessorRef.current.getOutputStream();
+          localStreamRef.current = procStream;
+          setLocalStream(new MediaStream(procStream.getTracks()));
+          replaceOutgoingVideoTrack(filterProcessorRef.current.getVideoTrack());
+          return;
+        }
+
+        const processor = new CameraFilterProcessor(raw, filterId);
+        filterProcessorRef.current = processor;
+        const procStream = processor.getOutputStream();
+        localStreamRef.current = procStream;
+        setLocalStream(procStream);
+        replaceOutgoingVideoTrack(processor.getVideoTrack());
+      } catch (err) {
+        setCallError(err instanceof Error ? err.message : 'Could not enable camera filter.');
+        setCameraFilterState('none');
+        localStreamRef.current = raw;
+        setLocalStream(raw);
+        replaceOutgoingVideoTrack(raw.getVideoTracks()[0] || null);
+      }
+    },
+    [myUid, replaceOutgoingVideoTrack]
+  );
+
   const toggleMute = useCallback(() => {
-    const stream = localStreamRef.current;
-    if (!stream) return;
+    const raw = rawStreamRef.current || localStreamRef.current;
+    if (!raw) return;
     setIsMuted((prev) => {
       const next = !prev;
-      stream.getAudioTracks().forEach((t) => {
+      raw.getAudioTracks().forEach((t) => {
         t.enabled = !next;
       });
+      if (localStreamRef.current && localStreamRef.current !== raw) {
+        localStreamRef.current.getAudioTracks().forEach((t) => {
+          t.enabled = !next;
+        });
+      }
       if (activeGroupIdRef.current && myUid) {
         void updateGroupCallParticipantMedia({
           groupId: activeGroupIdRef.current,
@@ -1010,15 +1128,20 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, [myUid]);
 
   const toggleCamera = useCallback(() => {
-    const stream = localStreamRef.current;
-    if (!stream) return;
-    const videoTracks = stream.getVideoTracks();
-    if (videoTracks.length === 0) return;
+    const raw = rawStreamRef.current || localStreamRef.current;
+    if (!raw) return;
+    const rawVideoTracks = raw.getVideoTracks();
+    if (rawVideoTracks.length === 0) return;
     setIsCameraOff((prev) => {
       const next = !prev;
-      videoTracks.forEach((t) => {
+      rawVideoTracks.forEach((t) => {
         t.enabled = !next;
       });
+      if (localStreamRef.current && localStreamRef.current !== raw) {
+        localStreamRef.current.getVideoTracks().forEach((t) => {
+          t.enabled = !next;
+        });
+      }
       if (activeGroupIdRef.current && myUid) {
         void updateGroupCallParticipantMedia({
           groupId: activeGroupIdRef.current,
@@ -1089,6 +1212,8 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       remoteStream,
       isMuted,
       isCameraOff,
+      hasVideoTrack,
+      cameraFilter,
       isMinimized,
       isFullscreen,
       callError,
@@ -1101,6 +1226,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       endCall,
       toggleMute,
       toggleCamera,
+      setCameraFilter,
       setMinimized,
       setFullscreen,
       toggleFullscreen,
@@ -1117,6 +1243,8 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       remoteStream,
       isMuted,
       isCameraOff,
+      hasVideoTrack,
+      cameraFilter,
       isMinimized,
       isFullscreen,
       callError,
@@ -1128,6 +1256,7 @@ export const CallProvider: React.FC<{ children: React.ReactNode }> = ({ children
       endCall,
       toggleMute,
       toggleCamera,
+      setCameraFilter,
       setMinimized,
       setFullscreen,
       toggleFullscreen

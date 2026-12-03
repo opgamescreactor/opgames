@@ -43,6 +43,7 @@ import type {
 } from '../utils/chessEngine';
 import {
   areAllSeatsFilled,
+  clampUtf8Bytes,
   clearBotSeats,
   collectParticipantUids,
   createEmptySeats,
@@ -146,8 +147,7 @@ export function sanitizeRoomCode(raw: unknown): string {
 }
 
 export function sanitizePlayerName(raw: unknown): string {
-  const s = String(raw || '').trim().slice(0, 24);
-  return s || 'Player';
+  return clampUtf8Bytes(raw, 24, 'Player');
 }
 
 export function generateCandidateRoomCode(): string {
@@ -585,7 +585,7 @@ export async function createFirestoreChessRoom(params: {
 }): Promise<{ code: string; uid: string }> {
   const uid = await ensureChessFirebaseUid();
   const safeName = sanitizePlayerName(params.playerName);
-  const safePlayerId = String(params.playerId || uid).trim().slice(0, 64) || uid;
+  const safePlayerId = clampUtf8Bytes(params.playerId, 64, uid);
   const tc = getTimeControlById(params.timeControlId || 'none');
   const teamMode = normalizeTeamMode(params.teamMode);
   const teamSize = getTeamSize(teamMode);

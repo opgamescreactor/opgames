@@ -21,6 +21,7 @@ import {
 } from './firebase';
 import { timestampToMs } from './chatService';
 import type { ArcadeGameType } from '../utils/arcadeEngines';
+import { clampUtf8Bytes } from '../utils/teamModes';
 
 const GAME_INVITES_COLLECTION = 'gameInvites';
 
@@ -99,14 +100,14 @@ export async function sendGameInvite(params: {
   const payload = {
     id: inviteId,
     fromUid: liveUser.uid,
-    fromName: String(params.fromName || 'Player').trim().slice(0, 64) || 'Player',
-    fromAvatarId: String(params.fromAvatarId || 'melon_classic').trim().slice(0, 64) || 'melon_classic',
+    fromName: clampUtf8Bytes(params.fromName, 64, 'Player'),
+    fromAvatarId: clampUtf8Bytes(params.fromAvatarId, 64, 'melon_classic'),
     toUid,
-    toName: String(params.toName || 'Friend').trim().slice(0, 64) || 'Friend',
+    toName: clampUtf8Bytes(params.toName, 64, 'Friend'),
     participantUids: [liveUser.uid, toUid] as [string, string],
     gameKind: params.gameKind,
     gameType: params.gameType,
-    gameTitle: String(params.gameTitle || 'Game').trim().slice(0, 64) || 'Game',
+    gameTitle: clampUtf8Bytes(params.gameTitle, 64, 'Game'),
     roomCode: cleanRoomCode,
     status: 'pending' as InviteStatus,
     createdAt: serverTimestamp(),

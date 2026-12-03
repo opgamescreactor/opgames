@@ -51,7 +51,7 @@ import {
 } from './serverRelay';
 import type { ArcadeGameType } from '../utils/arcadeEngines';
 import type { PieceColor } from '../utils/chessEngine';
-import type { TeamMode, TeamSeat } from '../utils/teamModes';
+import { clampUtf8Bytes, TeamMode, TeamSeat } from '../utils/teamModes';
 
 export interface InviteSenderInfo {
   playerId: string;
@@ -330,8 +330,8 @@ export async function sendGameInviteWithRoom(params: {
       params.gameKind === 'chess'
         ? sanitizeRoomCode(params.existingRoomCode)
         : sanitizeArcadeRoomCode(params.existingRoomCode);
-    const safeName = params.sender.displayName.trim().slice(0, 24) || 'Player';
-    const safePlayerId = String(params.sender.playerId || activeUid).trim().slice(0, 64) || activeUid;
+    const safeName = clampUtf8Bytes(params.sender.displayName, 24, 'Player');
+    const safePlayerId = clampUtf8Bytes(params.sender.playerId || activeUid, 64, activeUid);
 
     if (params.preferServerTransport || isFirestoreQuotaCooldownActive()) {
       return await trySendViaServerRelay(candidateCode, safePlayerId, safeName);
@@ -444,7 +444,7 @@ export async function sendGameInviteWithRoom(params: {
         (err instanceof Error && err.name.includes('AuthRequired')));
 
     const friendly =
-      isFirestorePermissionError(err) && auth.currentUser?.uid
+      stage.current === 'invite' && isFirestorePermissionError(err) && auth.currentUser?.uid
         ? 'Could not deliver invite directly — copy the room link or share your room code instead.'
         : formatFriendlyFirestoreError(
             err,
@@ -492,9 +492,8 @@ export async function sendGroupGameInvite(params: {
 
     const resolvedTeamMode: TeamMode =
       params.teamMode || (validRecipients.length >= 2 ? '2v2' : '1v1');
-    const safeName = params.sender.displayName.trim().slice(0, 24) || 'Player';
-    const safePlayerId =
-      String(params.sender.playerId || activeUid).trim().slice(0, 64) || activeUid;
+    const safeName = clampUtf8Bytes(params.sender.displayName, 24, 'Player');
+    const safePlayerId = clampUtf8Bytes(params.sender.playerId || activeUid, 64, activeUid);
     const challengeMsgId = createChatMessageId();
     const challengeText = `🎮 Started ${params.gameTitle} (${resolvedTeamMode.toUpperCase()}) · Room `;
 

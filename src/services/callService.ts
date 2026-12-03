@@ -13,6 +13,7 @@ import {
   updateDoc,
   where
 } from 'firebase/firestore';
+import { clampUtf8Bytes } from '../utils/teamModes';
 import {
   auth,
   db,
@@ -116,9 +117,7 @@ function isPermissionDeniedError(err: unknown): boolean {
 }
 
 function clampString(val: unknown, fallback: string, maxLen: number): string {
-  const str = typeof val === 'string' ? val.trim() : '';
-  if (!str) return fallback;
-  return str.slice(0, maxLen);
+  return clampUtf8Bytes(val, maxLen, fallback);
 }
 
 export function generateCallId(): string {

@@ -44,6 +44,32 @@ export function createOpenSeat(): TeamSeat {
   };
 }
 
+const utf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+/**
+ * Clamps a string cleanly by UTF-8 byte length (without splitting emoji surrogate pairs),
+ * matching Firestore Security Rules' `string.size()` UTF-8 byte semantics.
+ */
+export function clampUtf8Bytes(raw: unknown, maxBytes: number, fallback = ''): string {
+  const str = String(raw ?? '').trim();
+  if (!str) return fallback;
+  if (!utf8Encoder) {
+    return Array.from(str).slice(0, maxBytes).join('').trim() || fallback;
+  }
+  if (utf8Encoder.encode(str).length <= maxBytes) {
+    return str;
+  }
+  let out = '';
+  let usedBytes = 0;
+  for (const ch of str) {
+    const chBytes = utf8Encoder.encode(ch).length;
+    if (usedBytes + chBytes > maxBytes) break;
+    out += ch;
+    usedBytes += chBytes;
+  }
+  return out.trim() || fallback;
+}
+
 export function createHumanSeat(params: {
   uid?: string | null;
   playerId?: string | null;
@@ -51,17 +77,17 @@ export function createHumanSeat(params: {
 }): TeamSeat {
   const cleanUid =
     typeof params.uid === 'string' && params.uid.trim()
-      ? params.uid.trim().slice(0, 128)
+      ? clampUtf8Bytes(params.uid, 128)
       : null;
   const cleanPlayerId =
     typeof params.playerId === 'string' && params.playerId.trim()
-      ? params.playerId.trim().slice(0, 64)
+      ? clampUtf8Bytes(params.playerId, 64)
       : null;
   return {
     kind: 'human',
-    uid: cleanUid,
-    playerId: cleanPlayerId,
-    name: String(params.name || 'Player').trim().slice(0, 24) || 'Player',
+    uid: cleanUid || null,
+    playerId: cleanPlayerId || null,
+    name: clampUtf8Bytes(params.name, 24, 'Player'),
     botId: null
   };
 }
@@ -71,8 +97,8 @@ export function createBotSeat(bot: { id: string; name: string }): TeamSeat {
     kind: 'bot',
     uid: null,
     playerId: null,
-    name: String(bot.name || 'Bot').trim().slice(0, 24) || 'Bot',
-    botId: String(bot.id || 'bot').trim().slice(0, 32) || 'bot'
+    name: clampUtf8Bytes(bot.name, 24, 'Bot'),
+    botId: clampUtf8Bytes(bot.id, 32, 'bot')
   };
 }
 
@@ -226,10 +252,10 @@ export function sanitizeSeatList(
       if (item && (item.kind === 'human' || item.kind === 'bot' || item.kind === 'open')) {
         out.push({
           kind: item.kind,
-          uid: typeof item.uid === 'string' && item.uid ? item.uid.slice(0, 128) : null,
-          playerId: typeof item.playerId === 'string' && item.playerId ? item.playerId.slice(0, 64) : null,
-          name: typeof item.name === 'string' && item.name ? item.name.slice(0, 24) : null,
-          botId: typeof item.botId === 'string' && item.botId ? item.botId.slice(0, 32) : null
+          uid: typeof item.uid === 'string' && item.uid ? clampUtf8Bytes(item.uid, 128) : null,
+          playerId: typeof item.playerId === 'string' && item.playerId ? clampUtf8Bytes(item.playerId, 64) : null,
+          name: typeof item.name === 'string' && item.name ? clampUtf8Bytes(item.name, 24) : null,
+          botId: typeof item.botId === 'string' && item.botId ? clampUtf8Bytes(item.botId, 32) : null
         });
       } else {
         out.push(createOpenSeat());
@@ -294,10 +320,11 @@ export function summarizeTeamDisplayName(seats: TeamSeat[], fallbackLabel: strin
   if (filled.length === 0) return fallbackLabel;
   if (filled.length === 1) {
     const s = filled[0];
-    return s.kind === 'bot' ? `${s.name || 'Bot'}` : s.name || fallbackLabel;
+    const raw = s.kind === 'bot' ? `${s.name || 'Bot'}` : s.name || fallbackLabel;
+    return clampUtf8Bytes(raw, 24, fallbackLabel);
   }
   const names = filled.map(s => (s.name || (s.kind === 'bot' ? 'Bot' : 'Player')).split(' ')[0]);
-  return names.join(' & ').slice(0, 24) || fallbackLabel;
+  return clampUtf8Bytes(names.join(' & '), 24, fallbackLabel);
 }
 
 // ---------------- DETERMINISTIC TEAM TURN TRACKING ----------------

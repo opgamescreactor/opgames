@@ -25,6 +25,7 @@ import {
   OperationType
 } from './firebase';
 
+import { clampUtf8Bytes } from '../utils/teamModes';
 import {
   addServerGroupMembers,
   checkSameOriginServerSupported,
@@ -295,13 +296,11 @@ export function getCanonicalThreadMeta(uid1: string, uid2: string): {
 }
 
 function sanitizeDisplayName(name: string | null | undefined, fallbackUid: string): string {
-  const clean = String(name || '').trim().slice(0, 64);
-  return clean || `Player_${fallbackUid.slice(0, 5)}`;
+  return clampUtf8Bytes(name, 64, `Player_${fallbackUid.slice(0, 5)}`);
 }
 
 function sanitizeAvatarId(avatarId: string | null | undefined): string {
-  const clean = String(avatarId || '').trim().slice(0, 64);
-  return clean || 'melon_classic';
+  return clampUtf8Bytes(avatarId, 64, 'melon_classic');
 }
 
 function sanitizeFriendCodeOrNull(raw: unknown, uid: string): string | null {

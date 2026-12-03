@@ -1104,10 +1104,14 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
         },
         existingRoomCode: hadRoom ? roomCode : null,
         preferServerTransport,
-        preferredArcadeSeat: seatPref
+        preferredArcadeSeat: seatPref,
+        alsoSendDirectChatNotice: true
       });
 
       if (result.createdNewRoom && result.roomCode) {
+        lastRoomRef.current = result.roomCode;
+        setRoomCode(result.roomCode);
+        setViewStage('play');
         if (!result.ok) {
           suppressSyncErrorClearRef.current = true;
         }

@@ -1719,10 +1719,13 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
         existingRoomCode: hadRoom ? onlineRoomCode : null,
         preferServerTransport,
         preferredChessSide: sidePref,
-        chessTimeControlId: timeControlId
+        chessTimeControlId: timeControlId,
+        alsoSendDirectChatNotice: true
       });
 
       if (result.createdNewRoom && result.roomCode) {
+        lastOnlineRoomRef.current = result.roomCode;
+        setOnlineRoomCode(result.roomCode);
         if (!result.ok) {
           suppressSyncErrorClearRef.current = true;
         }
