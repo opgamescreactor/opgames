@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Check,
+  Copy,
   Gamepad2,
   Loader2,
   Lock,
@@ -103,11 +104,14 @@ export const InviteModal: React.FC<InviteModalProps> = ({
   const [isRefreshingAuth, setIsRefreshingAuth] = useState(false);
   const [isRefreshingDir, setIsRefreshingDir] = useState(false);
   const [forcePopupNext, setForcePopupNext] = useState(false);
+  const [copiedRoomCode, setCopiedRoomCode] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{
     kind: 'success' | 'error';
     text: string;
     authNeeded?: boolean;
     retryTarget?: InviteRecipient;
+    roomCode?: string;
+    gameKind?: InviteGameKind;
   } | null>(null);
 
   const liveFirebaseUid = auth.currentUser?.uid && isValidInviteTargetUid(auth.currentUser.uid)
@@ -239,16 +243,31 @@ export const InviteModal: React.FC<InviteModalProps> = ({
   const headerBg = activeTheme.bgHeader || '#040a14';
   const border = activeTheme.border || 'rgba(255,255,255,0.12)';
 
+  const handleCopyRoomShare = (roomCode: string, gameKind: InviteGameKind) => {
+    const url = `${window.location.origin}${window.location.pathname}?${
+      gameKind === 'chess' ? 'chessRoom' : 'arcadeRoom'
+    }=${roomCode}`;
+    try {
+      navigator.clipboard?.writeText(url);
+    } catch {}
+    setCopiedRoomCode(roomCode);
+    window.setTimeout(() => setCopiedRoomCode(null), 2000);
+  };
+
   const handleSendInvite = async (recipient: InviteRecipient) => {
     setFeedback(null);
     setSendingToUid(recipient.uid);
     try {
+      const freshUid =
+        auth.currentUser?.uid && isValidInviteTargetUid(auth.currentUser.uid)
+          ? auth.currentUser.uid
+          : myUid;
       const result = await sendGameInviteWithRoom({
         gameKind: selectedGame.gameKind,
         gameType: selectedGame.gameType,
         gameTitle: selectedGame.gameTitle,
         sender: {
-          playerId: myUid,
+          playerId: freshUid,
           displayName: myDisplayName,
           avatarId: myAvatarId
         },
@@ -275,8 +294,10 @@ export const InviteModal: React.FC<InviteModalProps> = ({
         setFeedback({
           kind: 'error',
           text: result.message,
-          authNeeded: result.authRequired,
-          retryTarget: result.authRequired ? recipient : undefined
+          authNeeded: Boolean(result.authRequired),
+          retryTarget: result.authRequired ? recipient : undefined,
+          roomCode: result.roomCode || undefined,
+          gameKind: selectedGame.gameKind
         });
       }
     } finally {
@@ -408,19 +429,60 @@ export const InviteModal: React.FC<InviteModalProps> = ({
                   <X className="w-3.5 h-3.5" />
                 </button>
               </div>
-              {feedback.kind === 'error' && feedback.authNeeded && feedback.retryTarget && (
-                <button
-                  type="button"
-                  disabled={isRefreshingAuth || Boolean(sendingToUid)}
-                  onClick={() => void handleRefreshAndRetry()}
-                  className="self-start px-3 py-1.5 rounded-xl bg-white text-slate-900 font-extrabold text-[11px] hover:bg-slate-100 cursor-pointer disabled:opacity-60"
-                >
-                  {isRefreshingAuth
-                    ? 'Refreshing sign-in...'
-                    : user?.uid
-                    ? 'Sign in / Refresh & Retry'
-                    : 'Sign in with Google'}
-                </button>
+              {feedback.kind === 'error' && (feedback.roomCode || (feedback.authNeeded && feedback.retryTarget)) && (
+                <div className="flex flex-wrap items-center gap-2">
+                  {feedback.roomCode && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          openGameRoom(
+                            feedback.gameKind === 'chess' ? 'chess' : 'rooms',
+                            feedback.roomCode!
+                          );
+                          onClose();
+                        }}
+                        className="px-3 py-1.5 rounded-xl bg-emerald-400 hover:bg-emerald-300 text-black font-extrabold text-[11px] flex items-center gap-1 cursor-pointer"
+                      >
+                        <Play className="w-3 h-3 fill-current" />
+                        <span>Open Room {feedback.roomCode}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleCopyRoomShare(
+                            feedback.roomCode!,
+                            feedback.gameKind || selectedGame.gameKind
+                          )
+                        }
+                        className="px-3 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 text-white font-bold text-[11px] flex items-center gap-1 cursor-pointer"
+                      >
+                        {copiedRoomCode === feedback.roomCode ? (
+                          <Check className="w-3 h-3 text-emerald-300" />
+                        ) : (
+                          <Copy className="w-3 h-3" />
+                        )}
+                        <span>
+                          {copiedRoomCode === feedback.roomCode ? 'Copied Link!' : 'Copy Invite Link'}
+                        </span>
+                      </button>
+                    </>
+                  )}
+                  {feedback.authNeeded && feedback.retryTarget && (
+                    <button
+                      type="button"
+                      disabled={isRefreshingAuth || Boolean(sendingToUid)}
+                      onClick={() => void handleRefreshAndRetry()}
+                      className="px-3 py-1.5 rounded-xl bg-white text-slate-900 font-extrabold text-[11px] hover:bg-slate-100 cursor-pointer disabled:opacity-60"
+                    >
+                      {isRefreshingAuth
+                        ? 'Refreshing sign-in...'
+                        : auth.currentUser?.uid
+                        ? 'Sign in / Refresh & Retry'
+                        : 'Sign in with Google'}
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           )}

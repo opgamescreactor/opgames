@@ -183,6 +183,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         try {
           localStorage.setItem('owen_gamer_profile', JSON.stringify(syncedProf));
         } catch {}
+        void syncMyChatProfile({
+          uid: u.uid,
+          displayName: syncedProf.displayName || u.displayName,
+          avatarId: syncedProf.avatarId || 'melon_classic',
+          isOnline: true,
+          force: true
+        }).catch(() => {});
         void backupFirebaseAuthSession();
       } catch (e) {
         console.warn('Auth profile sync warning:', e);
@@ -381,6 +388,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       try {
         localStorage.setItem('owen_gamer_profile', JSON.stringify(syncedProf));
       } catch {}
+      void syncMyChatProfile({
+        uid: appUser.uid,
+        displayName: syncedProf.displayName || appUser.displayName,
+        avatarId: syncedProf.avatarId || 'melon_classic',
+        isOnline: true,
+        force: true
+      }).catch(() => {});
     } catch (e) {
       const friendly = formatAuthErrorMessage(e);
       setAuthError(friendly);
@@ -417,6 +431,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       try {
         localStorage.setItem('owen_gamer_profile', JSON.stringify(guestProf));
       } catch {}
+      void syncMyChatProfile({
+        uid: targetUser.uid,
+        displayName: guestProf.displayName || cleanName,
+        avatarId: guestProf.avatarId || 'melon_classic',
+        isOnline: true,
+        force: true
+      }).catch(() => {});
     } catch {
       const localGuest = getOrCreateLocalGuest(cleanName);
       const guestProf = await updateUserProfile(localGuest.uid, {

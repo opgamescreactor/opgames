@@ -79,6 +79,10 @@ const knownChatProfileExists = new Set<string>();
 let lastPresenceSyncMs = 0;
 let lastPresenceSignature = '';
 
+export function hasKnownChatProfile(uid: string): boolean {
+  return knownChatProfileExists.has(uid);
+}
+
 const initialDirCache = readLocalCache<{ fetchedAt?: number; list?: ChatProfile[] } | null>(
   DIRECTORY_STORAGE_KEY,
   null
@@ -337,6 +341,7 @@ export async function syncMyChatProfile(params: {
 
   if (
     !params.force &&
+    knownChatProfileExists.has(uid) &&
     sig === lastPresenceSignature &&
     now - lastPresenceSyncMs < PRESENCE_SYNC_COOLDOWN_MS
   ) {
@@ -1327,6 +1332,201 @@ export function subscribeGroupMessages(
   };
 }
 
+export interface SendGroupMessageResult {
+  messageId: string;
+  resolvedGroupId: string;
+  createdGroup?: GroupChat;
+}
+
+export async function sendGroupMessageWithResolution(params: {
+  groupId: string;
+  groupName?: string;
+  groupEmoji?: string;
+  members?: GroupMemberSummary[];
+  myProfile: Pick<ChatProfile, 'userId' | 'displayName' | 'avatarId'>;
+  memberUids: string[];
+  text: string;
+  inviteGameKind?: 'chess' | 'arcade' | null;
+  inviteGameType?: string | null;
+  inviteGameTitle?: string | null;
+  inviteRoomCode?: string | null;
+  clientMessageId?: string;
+}): Promise<SendGroupMessageResult> {
+  const cleanText = String(params.text || '').trim().slice(0, 1000);
+  if (!cleanText) {
+    return { messageId: '', resolvedGroupId: params.groupId };
+  }
+
+  if (!auth.currentUser || auth.currentUser.uid !== params.myProfile.userId) {
+    throw new Error('Sign in to Firebase first to send group messages.');
+  }
+
+  const messageId = params.clientMessageId || createChatMessageId();
+  const senderName = sanitizeDisplayName(params.myProfile.displayName, params.myProfile.userId);
+  const senderAvatarId = sanitizeAvatarId(params.myProfile.avatarId);
+  const cleanRoomCode = params.inviteRoomCode
+    ? String(params.inviteRoomCode).trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8) || null
+    : null;
+  const previewText = cleanText.slice(0, 300);
+
+  const memberSeed: GroupMemberSummary[] = [
+    {
+      uid: params.myProfile.userId,
+      displayName: senderName,
+      avatarId: senderAvatarId,
+      friendCode: deriveFriendCode(params.myProfile.userId)
+    },
+    ...(Array.isArray(params.members) ? params.members : []),
+    ...(Array.isArray(params.memberUids) ? params.memberUids : []).map((uid) => ({
+      uid,
+      displayName: sanitizeDisplayName(undefined, uid),
+      avatarId: 'melon_classic',
+      friendCode: deriveFriendCode(uid)
+    }))
+  ];
+  const sanitized = sanitizeGroupMembers(memberSeed);
+
+  const sendViaServer = async (targetId = params.groupId): Promise<SendGroupMessageResult> => {
+    await sendServerGroupMessage({
+      groupId: targetId,
+      senderName,
+      senderAvatarId,
+      memberUids: sanitized.memberUids.length >= 2 ? sanitized.memberUids : params.memberUids,
+      members: sanitized.members.length >= 2 ? sanitized.members : params.members,
+      groupName: params.groupName,
+      groupEmoji: params.groupEmoji,
+      text: cleanText,
+      inviteGameKind: params.inviteGameKind,
+      inviteGameType: params.inviteGameType,
+      inviteGameTitle: params.inviteGameTitle,
+      inviteRoomCode: cleanRoomCode,
+      clientMessageId: messageId
+    });
+    return { messageId, resolvedGroupId: targetId };
+  };
+
+  if (isFirestoreQuotaCooldownActive()) {
+    return await sendViaServer();
+  }
+
+  const serverSupported = await checkSameOriginServerSupported(false);
+  if (params.groupId.startsWith('grp_srv_') && serverSupported) {
+    return await sendViaServer();
+  }
+
+  const targetGroupId = params.groupId.startsWith('grp_srv_') ? createGroupChatId() : params.groupId;
+  const groupRef = doc(db, GROUP_CHATS_COLLECTION, targetGroupId);
+  const messageRef = doc(db, GROUP_CHATS_COLLECTION, targetGroupId, 'messages', messageId);
+  const path = `${GROUP_CHATS_COLLECTION}/${targetGroupId}/messages/${messageId}`;
+
+  const buildMessagePayload = (targetMemberUids: string[]) => ({
+    id: messageId,
+    groupId: targetGroupId,
+    senderUid: params.myProfile.userId,
+    senderName,
+    senderAvatarId,
+    memberUids: targetMemberUids,
+    text: cleanText,
+    inviteGameKind: params.inviteGameKind || null,
+    inviteGameType: params.inviteGameType ? String(params.inviteGameType).slice(0, 32) : null,
+    inviteGameTitle: params.inviteGameTitle ? String(params.inviteGameTitle).slice(0, 64) : null,
+    inviteRoomCode: cleanRoomCode,
+    createdAt: serverTimestamp()
+  });
+
+  const commitBatchWithMemberUids = async (targetMemberUids: string[]) => {
+    const batch = writeBatch(db);
+    batch.update(groupRef, {
+      lastMessageText: previewText,
+      lastMessageSenderUid: params.myProfile.userId,
+      lastMessageSenderName: senderName,
+      updatedAt: serverTimestamp()
+    });
+    batch.set(messageRef, buildMessagePayload(targetMemberUids));
+    await batch.commit();
+  };
+
+  const commitCreateGroupAndMessage = async (): Promise<SendGroupMessageResult> => {
+    if (sanitized.memberUids.length < 2) {
+      throw new Error('Add at least 1 other online player to sync this group chat.');
+    }
+    const cleanName = String(params.groupName || 'Squad Group').trim().slice(0, 48) || 'Squad Group';
+    const cleanEmoji = String(params.groupEmoji || '🍉').trim().slice(0, 16) || '🍉';
+    const groupPayload = {
+      id: targetGroupId,
+      name: cleanName,
+      avatarEmoji: cleanEmoji,
+      creatorUid: params.myProfile.userId,
+      memberUids: sanitized.memberUids,
+      members: sanitized.members,
+      lastMessageText: previewText,
+      lastMessageSenderUid: params.myProfile.userId,
+      lastMessageSenderName: senderName,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp()
+    };
+
+    const batch = writeBatch(db);
+    batch.set(groupRef, groupPayload);
+    batch.set(messageRef, buildMessagePayload(sanitized.memberUids));
+    await batch.commit();
+    knownExistingGroups.add(targetGroupId);
+
+    const createdGroup: GroupChat = {
+      ...groupPayload,
+      createdAt: Date.now(),
+      updatedAt: Date.now()
+    };
+    return { messageId, resolvedGroupId: targetGroupId, createdGroup };
+  };
+
+  try {
+    if (params.groupId.startsWith('grp_srv_')) {
+      return await commitCreateGroupAndMessage();
+    }
+    await commitBatchWithMemberUids(params.memberUids);
+    knownExistingGroups.add(targetGroupId);
+    // Best-effort mirror to live server relay
+    void sendViaServer(targetGroupId).catch(() => {});
+    return { messageId, resolvedGroupId: targetGroupId };
+  } catch (err) {
+    if (isFirestoreQuotaError(err)) {
+      markFirestoreQuotaCooldown();
+      return await sendViaServer();
+    }
+    const code = (err as { code?: string } | null)?.code;
+    if (code === 'not-found' || isPermissionDeniedError(err)) {
+      // Missing group doc or updated roster; re-read once and update or create atomically
+      try {
+        const snap = await getDoc(groupRef);
+        if (snap.exists()) {
+          const fresh = snap.data() as GroupChat;
+          if (Array.isArray(fresh.memberUids) && fresh.memberUids.includes(params.myProfile.userId)) {
+            await commitBatchWithMemberUids(fresh.memberUids);
+            knownExistingGroups.add(targetGroupId);
+            void sendViaServer(targetGroupId).catch(() => {});
+            return { messageId, resolvedGroupId: targetGroupId };
+          }
+        } else if (sanitized.memberUids.length >= 2) {
+          return await commitCreateGroupAndMessage();
+        }
+      } catch (retryErr) {
+        if (isFirestoreQuotaError(retryErr)) {
+          markFirestoreQuotaCooldown();
+          return await sendViaServer();
+        }
+      }
+      if (serverSupported) {
+        return await sendViaServer();
+      }
+      if (isPermissionDeniedError(err)) {
+        handleFirestoreError(err, OperationType.WRITE, path);
+      }
+    }
+    throw err;
+  }
+}
+
 export async function sendGroupMessage(params: {
   groupId: string;
   groupName?: string;
@@ -1341,110 +1541,8 @@ export async function sendGroupMessage(params: {
   inviteRoomCode?: string | null;
   clientMessageId?: string;
 }): Promise<string> {
-  const cleanText = String(params.text || '').trim().slice(0, 1000);
-  if (!cleanText) return '';
-
-  if (!auth.currentUser || auth.currentUser.uid !== params.myProfile.userId) {
-    throw new Error('Sign in to Firebase first to send group messages.');
-  }
-
-  const messageId = params.clientMessageId || createChatMessageId();
-  const senderName = sanitizeDisplayName(params.myProfile.displayName, params.myProfile.userId);
-  const senderAvatarId = sanitizeAvatarId(params.myProfile.avatarId);
-  const cleanRoomCode = params.inviteRoomCode
-    ? String(params.inviteRoomCode).trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8) || null
-    : null;
-
-  const sendViaServer = async () => {
-    await sendServerGroupMessage({
-      groupId: params.groupId,
-      senderName,
-      senderAvatarId,
-      memberUids: params.memberUids,
-      members: params.members,
-      groupName: params.groupName,
-      groupEmoji: params.groupEmoji,
-      text: cleanText,
-      inviteGameKind: params.inviteGameKind,
-      inviteGameType: params.inviteGameType,
-      inviteGameTitle: params.inviteGameTitle,
-      inviteRoomCode: cleanRoomCode,
-      clientMessageId: messageId
-    });
-    return messageId;
-  };
-
-  if (params.groupId.startsWith('grp_srv_') || isFirestoreQuotaCooldownActive()) {
-    return await sendViaServer();
-  }
-
-  const groupRef = doc(db, GROUP_CHATS_COLLECTION, params.groupId);
-  const messageRef = doc(db, GROUP_CHATS_COLLECTION, params.groupId, 'messages', messageId);
-  const path = `${GROUP_CHATS_COLLECTION}/${params.groupId}/messages/${messageId}`;
-  const previewText = cleanText.slice(0, 300);
-
-  const commitBatchWithMemberUids = async (targetMemberUids: string[]) => {
-    const batch = writeBatch(db);
-    batch.update(groupRef, {
-      lastMessageText: previewText,
-      lastMessageSenderUid: params.myProfile.userId,
-      lastMessageSenderName: senderName,
-      updatedAt: serverTimestamp()
-    });
-    batch.set(messageRef, {
-      id: messageId,
-      groupId: params.groupId,
-      senderUid: params.myProfile.userId,
-      senderName,
-      senderAvatarId,
-      memberUids: targetMemberUids,
-      text: cleanText,
-      inviteGameKind: params.inviteGameKind || null,
-      inviteGameType: params.inviteGameType ? String(params.inviteGameType).slice(0, 32) : null,
-      inviteGameTitle: params.inviteGameTitle ? String(params.inviteGameTitle).slice(0, 64) : null,
-      inviteRoomCode: cleanRoomCode,
-      createdAt: serverTimestamp()
-    });
-    await batch.commit();
-  };
-
-  try {
-    await commitBatchWithMemberUids(params.memberUids);
-    knownExistingGroups.add(params.groupId);
-    // Best-effort mirror to live server relay
-    void sendViaServer().catch(() => {});
-    return messageId;
-  } catch (err) {
-    if (isFirestoreQuotaError(err)) {
-      markFirestoreQuotaCooldown();
-      return await sendViaServer();
-    }
-    if (isPermissionDeniedError(err)) {
-      // Roster may have changed right before send; re-read fresh memberUids once and retry
-      try {
-        const snap = await getDoc(groupRef);
-        if (snap.exists()) {
-          const fresh = snap.data() as GroupChat;
-          if (Array.isArray(fresh.memberUids) && fresh.memberUids.includes(params.myProfile.userId)) {
-            await commitBatchWithMemberUids(fresh.memberUids);
-            knownExistingGroups.add(params.groupId);
-            void sendViaServer().catch(() => {});
-            return messageId;
-          }
-        }
-      } catch (retryErr) {
-        if (isFirestoreQuotaError(retryErr)) {
-          markFirestoreQuotaCooldown();
-          return await sendViaServer();
-        }
-      }
-      if (await checkSameOriginServerSupported(false)) {
-        return await sendViaServer();
-      }
-      handleFirestoreError(err, OperationType.WRITE, path);
-    }
-    throw err;
-  }
+  const res = await sendGroupMessageWithResolution(params);
+  return res.messageId;
 }
 
 export async function addMembersToGroupChat(

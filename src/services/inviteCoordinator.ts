@@ -29,8 +29,13 @@ import {
 } from './inviteService';
 import {
   createChatMessageId,
+  GroupChat,
+  GroupMemberSummary,
+  hasKnownChatProfile,
   sendDirectMessage,
-  sendGroupMessage
+  SendGroupMessageResult,
+  sendGroupMessageWithResolution,
+  syncMyChatProfile
 } from './chatService';
 import {
   checkSameOriginServerSupported,
@@ -66,6 +71,8 @@ export interface CoordinatedInviteResult {
   senderUid: string;
   createdNewRoom: boolean;
   inviteId?: string;
+  resolvedGroupId?: string;
+  createdGroup?: GroupChat;
   transport?: 'firestore' | 'server';
   authRequired?: boolean;
   message: string;
@@ -110,10 +117,26 @@ export async function verifyLiveFirebaseInviteAuth(
   if (current?.uid) {
     try {
       await current.getIdToken();
+      if (!hasKnownChatProfile(current.uid)) {
+        void syncMyChatProfile({
+          uid: current.uid,
+          displayName: current.displayName,
+          avatarId: 'melon_classic',
+          isOnline: true
+        }).catch(() => {});
+      }
       return current.uid;
     } catch {
       try {
         await current.getIdToken(true);
+        if (!hasKnownChatProfile(current.uid)) {
+          void syncMyChatProfile({
+            uid: current.uid,
+            displayName: current.displayName,
+            avatarId: 'melon_classic',
+            isOnline: true
+          }).catch(() => {});
+        }
         return current.uid;
       } catch {
         // Fall through to sign-in prompt
@@ -403,29 +426,26 @@ export async function sendGameInviteWithRoom(params: {
       const isAuthErr =
         innerErr instanceof ChessAuthRequiredError ||
         innerErr instanceof ArcadeAuthRequiredError ||
-        isServerAuthError(innerErr);
-      if (
-        !isAuthErr &&
-        (isFirestoreQuotaError(innerErr) ||
-          isFirestoreQuotaCooldownActive() ||
-          isFirestorePermissionError(innerErr) ||
-          (await checkSameOriginServerSupported(false)))
-      ) {
+        isServerAuthError(innerErr) ||
+        (innerErr instanceof Error && innerErr.name.includes('AuthRequired'));
+      if (!isAuthErr && (await checkSameOriginServerSupported(false))) {
         return await trySendViaServerRelay(candidateCode, safePlayerId, safeName, innerErr);
       }
       throw innerErr;
     }
   } catch (err) {
+    const errCode = (err as { code?: string } | null)?.code || '';
     const authNeeded =
-      !auth.currentUser?.uid ||
-      err instanceof ChessAuthRequiredError ||
-      err instanceof ArcadeAuthRequiredError ||
-      isServerAuthError(err) ||
-      (err instanceof Error && err.name.includes('AuthRequired'));
+      errCode !== 'auth/unauthorized-domain' &&
+      (!auth.currentUser?.uid ||
+        err instanceof ChessAuthRequiredError ||
+        err instanceof ArcadeAuthRequiredError ||
+        isServerAuthError(err) ||
+        (err instanceof Error && err.name.includes('AuthRequired')));
 
     const friendly =
       isFirestorePermissionError(err) && auth.currentUser?.uid
-        ? 'Could not deliver invite directly via cloud rules — try again or share the room code.'
+        ? 'Could not deliver invite directly — copy the room link or share your room code instead.'
         : formatFriendlyFirestoreError(
             err,
             stage.current === 'auth'
@@ -453,6 +473,7 @@ export async function sendGroupGameInvite(params: {
   groupId: string;
   groupName?: string;
   groupEmoji?: string;
+  members?: GroupMemberSummary[];
   memberUids: string[];
   recipientTargets: InviteTargetInfo[];
   gameKind: InviteGameKind;
@@ -477,9 +498,28 @@ export async function sendGroupGameInvite(params: {
     const challengeMsgId = createChatMessageId();
     const challengeText = `🎮 Started ${params.gameTitle} (${resolvedTeamMode.toUpperCase()}) · Room `;
 
+    const memberSummaries: GroupMemberSummary[] =
+      Array.isArray(params.members) && params.members.length >= 2
+        ? params.members
+        : [
+            {
+              uid: activeUid,
+              displayName: params.sender.displayName.trim() || 'Player',
+              avatarId: params.sender.avatarId || 'melon_classic',
+              friendCode: null
+            },
+            ...validRecipients.map((r) => ({
+              uid: r.uid,
+              displayName: r.displayName.trim() || 'Friend',
+              avatarId: r.avatarId || 'melon_classic',
+              friendCode: null
+            }))
+          ];
+
+    const serverSupported = await checkSameOriginServerSupported(false);
+
     const sendGroupViaServerRelay = async (reasonErr?: unknown): Promise<CoordinatedInviteResult> => {
-      const supported = await checkSameOriginServerSupported(false);
-      if (!supported) {
+      if (!serverSupported) {
         if (reasonErr) throw reasonErr;
         throw new Error('Daily cloud database quota reached — same-origin server relay is unavailable on this host.');
       }
@@ -507,21 +547,6 @@ export async function sendGroupGameInvite(params: {
       }
 
       const cardText = `${challengeText}${roomCode} — tap Join Room to play!`;
-      const memberSummaries = [
-        {
-          uid: activeUid,
-          displayName: params.sender.displayName.trim() || 'Player',
-          avatarId: params.sender.avatarId || 'melon_classic',
-          friendCode: null
-        },
-        ...validRecipients.map((r) => ({
-          uid: r.uid,
-          displayName: r.displayName.trim() || 'Friend',
-          avatarId: r.avatarId || 'melon_classic',
-          friendCode: null
-        }))
-      ];
-
       await sendServerGroupMessage({
         groupId: params.groupId,
         senderName: params.sender.displayName.trim() || 'Player',
@@ -563,8 +588,19 @@ export async function sendGroupGameInvite(params: {
       };
     };
 
-    if (params.groupId.startsWith('grp_srv_') || isFirestoreQuotaCooldownActive()) {
+    if (serverSupported && (params.groupId.startsWith('grp_srv_') || isFirestoreQuotaCooldownActive())) {
       return await sendGroupViaServerRelay();
+    }
+
+    if (isFirestoreQuotaCooldownActive() && !serverSupported) {
+      return {
+        ok: false,
+        roomCode: '',
+        senderUid: activeUid,
+        createdNewRoom: false,
+        authRequired: false,
+        message: 'Daily cloud database quota reached — unable to create an online group room right now.'
+      };
     }
 
     try {
@@ -590,28 +626,35 @@ export async function sendGroupGameInvite(params: {
         activeUid = created.uid || activeUid;
       }
 
-      // Post embedded room card message directly in the group chat (all members see it)
-      await sendGroupMessage({
-        groupId: params.groupId,
-        groupName: params.groupName,
-        groupEmoji: params.groupEmoji,
-        myProfile: {
-          userId: activeUid,
-          displayName: params.sender.displayName.trim() || 'Player',
-          avatarId: params.sender.avatarId || 'melon_classic'
-        },
-        memberUids: params.memberUids,
-        text: `${challengeText}${roomCode} — tap Join Room to play!`,
-        inviteGameKind: params.gameKind,
-        inviteGameType: params.gameType,
-        inviteGameTitle: params.gameTitle,
-        inviteRoomCode: roomCode,
-        clientMessageId: challengeMsgId
-      });
+      // Post embedded room card message directly in the group chat (auto-creates Firestore group if needed)
+      let groupMsgRes: SendGroupMessageResult | null = null;
+      let groupMsgErr: unknown = null;
+      try {
+        groupMsgRes = await sendGroupMessageWithResolution({
+          groupId: params.groupId,
+          groupName: params.groupName,
+          groupEmoji: params.groupEmoji,
+          members: memberSummaries,
+          myProfile: {
+            userId: activeUid,
+            displayName: params.sender.displayName.trim() || 'Player',
+            avatarId: params.sender.avatarId || 'melon_classic'
+          },
+          memberUids: params.memberUids,
+          text: `${challengeText}${roomCode} — tap Join Room to play!`,
+          inviteGameKind: params.gameKind,
+          inviteGameType: params.gameType,
+          inviteGameTitle: params.gameTitle,
+          inviteRoomCode: roomCode,
+          clientMessageId: challengeMsgId
+        });
+      } catch (err) {
+        groupMsgErr = err;
+      }
 
-      // Also push individual gameInvite toasts (server relay handles any peer missing a Firestore profile)
-      await Promise.allSettled(
-        validRecipients.slice(0, 3).map((rec) =>
+      // Push direct gameInvite notifications to group recipients independently so card or toast delivery succeeds
+      const inviteResults = await Promise.allSettled(
+        validRecipients.slice(0, 6).map((rec) =>
           sendGameInvite({
             fromUid: activeUid,
             fromName: params.sender.displayName.trim() || 'Player',
@@ -622,8 +665,8 @@ export async function sendGroupGameInvite(params: {
             gameType: params.gameType,
             gameTitle: params.gameTitle,
             roomCode
-          }).catch(async () => {
-            if (await checkSameOriginServerSupported(false)) {
+          }).catch(async (invErr) => {
+            if (serverSupported) {
               await sendServerGameInvite({
                 fromName: params.sender.displayName.trim() || 'Player',
                 fromAvatarId: params.sender.avatarId || 'melon_classic',
@@ -634,18 +677,40 @@ export async function sendGroupGameInvite(params: {
                 gameTitle: params.gameTitle,
                 roomCode
               });
+              return 'server-invite';
             }
+            throw invErr;
           })
         )
       );
 
+      const anyDirectInviteSent = inviteResults.some((res) => res.status === 'fulfilled');
+      if (groupMsgRes || anyDirectInviteSent) {
+        return {
+          ok: true,
+          roomCode,
+          senderUid: activeUid,
+          createdNewRoom: true,
+          resolvedGroupId: groupMsgRes?.resolvedGroupId,
+          createdGroup: groupMsgRes?.createdGroup,
+          transport: 'firestore',
+          message: groupMsgRes
+            ? `Shared ${params.gameTitle} (Room ${roomCode}) with group!`
+            : `Room ${roomCode} opened and direct invites sent to group members!`
+        };
+      }
+
+      if (serverSupported) {
+        return await sendGroupViaServerRelay(groupMsgErr);
+      }
+
       return {
-        ok: true,
+        ok: false,
         roomCode,
         senderUid: activeUid,
         createdNewRoom: true,
-        transport: 'firestore',
-        message: `Shared ${params.gameTitle} (Room ${roomCode}) with group!`
+        authRequired: false,
+        message: `Room ${roomCode} is open, but could not post to the group — copy the room link to share it!`
       };
     } catch (innerErr) {
       if (isFirestoreQuotaError(innerErr)) {
@@ -654,32 +719,32 @@ export async function sendGroupGameInvite(params: {
       const isAuthErr =
         innerErr instanceof ChessAuthRequiredError ||
         innerErr instanceof ArcadeAuthRequiredError ||
-        isServerAuthError(innerErr);
-      if (
-        !isAuthErr &&
-        (isFirestoreQuotaError(innerErr) ||
-          isFirestoreQuotaCooldownActive() ||
-          isFirestorePermissionError(innerErr) ||
-          (await checkSameOriginServerSupported(false)))
-      ) {
+        isServerAuthError(innerErr) ||
+        (innerErr instanceof Error && innerErr.name.includes('AuthRequired'));
+      if (!isAuthErr && serverSupported) {
         return await sendGroupViaServerRelay(innerErr);
       }
       throw innerErr;
     }
   } catch (err) {
+    const errCode = (err as { code?: string } | null)?.code || '';
     const authNeeded =
-      !auth.currentUser?.uid ||
-      err instanceof ChessAuthRequiredError ||
-      err instanceof ArcadeAuthRequiredError ||
-      isServerAuthError(err) ||
-      (err instanceof Error && err.name.includes('AuthRequired'));
+      errCode !== 'auth/unauthorized-domain' &&
+      (!auth.currentUser?.uid ||
+        err instanceof ChessAuthRequiredError ||
+        err instanceof ArcadeAuthRequiredError ||
+        isServerAuthError(err) ||
+        (err instanceof Error && err.name.includes('AuthRequired')));
     return {
       ok: false,
       roomCode,
       senderUid: activeUid,
       createdNewRoom: Boolean(roomCode),
       authRequired: authNeeded,
-      message: formatFriendlyFirestoreError(err, 'Could not start group game room. Please try again.')
+      message:
+        roomCode
+          ? `Room ${roomCode} is open — copy the room link or share your room code to play!`
+          : formatFriendlyFirestoreError(err, 'Could not start group game room. Please try again.')
     };
   }
 }

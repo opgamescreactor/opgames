@@ -71,7 +71,7 @@ import {
   removeMemberFromGroupChat,
   renameGroupChat,
   sendDirectMessage,
-  sendGroupMessage,
+  sendGroupMessageWithResolution,
   setDiscoverablePreference,
   subscribeGroupMessages,
   subscribeThreadMessages,
@@ -215,6 +215,11 @@ export const ChatBoxWidget: React.FC<ChatBoxWidgetProps> = ({
   } | null>(null);
   const [forceChatPopupRetry, setForceChatPopupRetry] = useState(false);
   const [isRefreshingChatAuth, setIsRefreshingChatAuth] = useState(false);
+  const [failedInviteRoomCode, setFailedInviteRoomCode] = useState<{
+    code: string;
+    gameKind: 'chess' | 'arcade';
+  } | null>(null);
+  const [copiedInviteLink, setCopiedInviteLink] = useState(false);
 
   // Group Creation & Management state
   const [showCreateGroupPanel, setShowCreateGroupPanel] = useState(false);
@@ -630,7 +635,7 @@ export const ChatBoxWidget: React.FC<ChatBoxWidgetProps> = ({
       ]);
 
       try {
-        await sendGroupMessage({
+        const res = await sendGroupMessageWithResolution({
           groupId: targetGroup.id,
           groupName: targetGroup.name,
           groupEmoji: targetGroup.avatarEmoji,
@@ -644,13 +649,23 @@ export const ChatBoxWidget: React.FC<ChatBoxWidgetProps> = ({
           text: draft,
           clientMessageId
         });
-        upsertGroupChat({
-          ...targetGroup,
-          lastMessageText: draft.slice(0, 300),
-          lastMessageSenderUid: myUid,
-          lastMessageSenderName: myDisplayName,
-          updatedAt: Date.now()
-        });
+        if (res.createdGroup) {
+          upsertGroupChat(res.createdGroup);
+          setActiveGroupId(res.resolvedGroupId);
+          setOptimisticGroupMessages((prev) =>
+            prev.map((m) =>
+              m.id === clientMessageId ? { ...m, groupId: res.resolvedGroupId } : m
+            )
+          );
+        } else {
+          upsertGroupChat({
+            ...targetGroup,
+            lastMessageText: draft.slice(0, 300),
+            lastMessageSenderUid: myUid,
+            lastMessageSenderName: myDisplayName,
+            updatedAt: Date.now()
+          });
+        }
       } catch (err) {
         setOptimisticGroupMessages((prev) => prev.filter((m) => m.id !== clientMessageId));
         setMessageInput((curr) => curr || draft);
@@ -704,9 +719,14 @@ export const ChatBoxWidget: React.FC<ChatBoxWidgetProps> = ({
     gameType: 'chess' | ArcadeGameType;
     gameTitle: string;
   }) => {
-    if (!activePartner || !myUid || invitingGameKey) return;
+    const activeUid =
+      auth.currentUser?.uid && isValidInviteTargetUid(auth.currentUser.uid)
+        ? auth.currentUser.uid
+        : myUid;
+    if (!activePartner || !activeUid || invitingGameKey) return;
     setChatError(null);
     setFailedInviteOption(null);
+    setFailedInviteRoomCode(null);
     setInvitingGameKey(gameOption.gameType);
 
     try {
@@ -715,7 +735,7 @@ export const ChatBoxWidget: React.FC<ChatBoxWidgetProps> = ({
         gameType: gameOption.gameType,
         gameTitle: gameOption.gameTitle,
         sender: {
-          playerId: myUid,
+          playerId: activeUid,
           displayName: myDisplayName,
           avatarId: myAvatarId
         },
@@ -730,6 +750,7 @@ export const ChatBoxWidget: React.FC<ChatBoxWidgetProps> = ({
       if (result.ok) {
         setForceChatPopupRetry(false);
         setFailedInviteOption(null);
+        setFailedInviteRoomCode(null);
         setShowInvitePicker(false);
         setIsFullscreen(false);
         setChatNotice(result.message);
@@ -741,6 +762,9 @@ export const ChatBoxWidget: React.FC<ChatBoxWidgetProps> = ({
       } else {
         if (result.authRequired) {
           setFailedInviteOption({ scope: 'direct', ...gameOption });
+        }
+        if (result.roomCode) {
+          setFailedInviteRoomCode({ code: result.roomCode, gameKind: gameOption.gameKind });
         }
         setChatError(result.message);
       }
@@ -754,14 +778,19 @@ export const ChatBoxWidget: React.FC<ChatBoxWidgetProps> = ({
     gameType: 'chess' | ArcadeGameType;
     gameTitle: string;
   }) => {
-    if (!activeGroup || !myUid || invitingGameKey) return;
+    const activeUid =
+      auth.currentUser?.uid && isValidInviteTargetUid(auth.currentUser.uid)
+        ? auth.currentUser.uid
+        : myUid;
+    if (!activeGroup || !activeUid || invitingGameKey) return;
     setChatError(null);
     setFailedInviteOption(null);
+    setFailedInviteRoomCode(null);
     setInvitingGameKey(gameOption.gameType);
 
     try {
       const recipientTargets = activeGroup.members
-        .filter((m) => m.uid !== myUid)
+        .filter((m) => m.uid !== activeUid)
         .map((m) => ({
           uid: m.uid,
           displayName: m.displayName,
@@ -772,21 +801,27 @@ export const ChatBoxWidget: React.FC<ChatBoxWidgetProps> = ({
         groupId: activeGroup.id,
         groupName: activeGroup.name,
         groupEmoji: activeGroup.avatarEmoji,
+        members: activeGroup.members,
         memberUids: activeGroup.memberUids,
         recipientTargets,
         gameKind: gameOption.gameKind,
         gameType: gameOption.gameType,
         gameTitle: gameOption.gameTitle,
         sender: {
-          playerId: myUid,
+          playerId: activeUid,
           displayName: myDisplayName,
           avatarId: myAvatarId
         }
       });
 
       if (result.ok) {
+        if (result.createdGroup) {
+          upsertGroupChat(result.createdGroup);
+          setActiveGroupId(result.resolvedGroupId || result.createdGroup.id);
+        }
         setForceChatPopupRetry(false);
         setFailedInviteOption(null);
+        setFailedInviteRoomCode(null);
         setShowInvitePicker(false);
         setIsFullscreen(false);
         setChatNotice(result.message);
@@ -798,6 +833,9 @@ export const ChatBoxWidget: React.FC<ChatBoxWidgetProps> = ({
       } else {
         if (result.authRequired) {
           setFailedInviteOption({ scope: 'group', ...gameOption });
+        }
+        if (result.roomCode) {
+          setFailedInviteRoomCode({ code: result.roomCode, gameKind: gameOption.gameKind });
         }
         setChatError(result.message);
       }
@@ -1173,6 +1211,7 @@ export const ChatBoxWidget: React.FC<ChatBoxWidgetProps> = ({
               onClick={() => {
                 setChatError(null);
                 setFailedInviteOption(null);
+                setFailedInviteRoomCode(null);
                 clearAuthError();
               }}
               className="text-rose-300 hover:text-white cursor-pointer"
@@ -1180,19 +1219,60 @@ export const ChatBoxWidget: React.FC<ChatBoxWidgetProps> = ({
               <X className="w-3 h-3" />
             </button>
           </div>
-          {failedInviteOption && (
-            <button
-              type="button"
-              disabled={isRefreshingChatAuth || Boolean(invitingGameKey)}
-              onClick={() => void handleRefreshAndRetryInvite()}
-              className="self-start px-2.5 py-1 rounded-lg bg-white text-slate-900 font-extrabold text-[10px] hover:bg-slate-100 cursor-pointer disabled:opacity-60"
-            >
-              {isRefreshingChatAuth
-                ? 'Refreshing sign-in...'
-                : auth.currentUser && !auth.currentUser.isAnonymous
-                ? 'Refresh Sign-In & Retry'
-                : 'Sign in with Google'}
-            </button>
+          {(failedInviteRoomCode || failedInviteOption) && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {failedInviteRoomCode && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      openGameRoom(
+                        failedInviteRoomCode.gameKind === 'chess' ? 'chess' : 'rooms',
+                        failedInviteRoomCode.code
+                      );
+                      setFailedInviteRoomCode(null);
+                      setChatError(null);
+                      if (!isPinnedOpen) onClose();
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-black font-extrabold text-[10px] flex items-center gap-1 cursor-pointer"
+                  >
+                    <Play className="w-2.5 h-2.5 fill-current" />
+                    <span>Open Room {failedInviteRoomCode.code}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const link = `${window.location.origin}${window.location.pathname}?${
+                        failedInviteRoomCode.gameKind === 'chess' ? 'chessRoom' : 'arcadeRoom'
+                      }=${failedInviteRoomCode.code}`;
+                      try {
+                        navigator.clipboard?.writeText(link);
+                      } catch {}
+                      setCopiedInviteLink(true);
+                      window.setTimeout(() => setCopiedInviteLink(false), 1800);
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-white/15 hover:bg-white/25 text-white font-bold text-[10px] flex items-center gap-1 cursor-pointer"
+                  >
+                    {copiedInviteLink ? <Check className="w-2.5 h-2.5 text-emerald-300" /> : <Copy className="w-2.5 h-2.5" />}
+                    <span>{copiedInviteLink ? 'Copied!' : 'Copy Room Link'}</span>
+                  </button>
+                </>
+              )}
+              {failedInviteOption && (
+                <button
+                  type="button"
+                  disabled={isRefreshingChatAuth || Boolean(invitingGameKey)}
+                  onClick={() => void handleRefreshAndRetryInvite()}
+                  className="px-2.5 py-1 rounded-lg bg-white text-slate-900 font-extrabold text-[10px] hover:bg-slate-100 cursor-pointer disabled:opacity-60"
+                >
+                  {isRefreshingChatAuth
+                    ? 'Refreshing sign-in...'
+                    : auth.currentUser && !auth.currentUser.isAnonymous
+                    ? 'Refresh Sign-In & Retry'
+                    : 'Sign in with Google'}
+                </button>
+              )}
+            </div>
           )}
         </div>
       )}

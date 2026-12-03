@@ -797,12 +797,7 @@ service cloud.firestore {
           contactUid != request.auth.uid &&
           isValidUserContact(incoming()) &&
           incoming().contactUid == contactUid &&
-          incoming().addedAt == request.time &&
-          (
-            exists(/databases/$(database)/documents/chatProfiles/$(contactUid)) ||
-            exists(/databases/$(database)/documents/users/$(contactUid)) ||
-            exists(/databases/$(database)/documents/leaderboardProfiles/$(contactUid))
-          );
+          incoming().addedAt == request.time;
         allow update: if isSignedIn() &&
           request.auth.uid == userId &&
           isValidId(contactUid) &&
@@ -863,17 +858,7 @@ service cloud.firestore {
         incoming().threadId == threadId &&
         (incoming().userAUid == request.auth.uid || incoming().userBUid == request.auth.uid) &&
         incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time &&
-        (
-          exists(/databases/$(database)/documents/chatProfiles/$(incoming().userAUid)) ||
-          exists(/databases/$(database)/documents/users/$(incoming().userAUid)) ||
-          exists(/databases/$(database)/documents/leaderboardProfiles/$(incoming().userAUid))
-        ) &&
-        (
-          exists(/databases/$(database)/documents/chatProfiles/$(incoming().userBUid)) ||
-          exists(/databases/$(database)/documents/users/$(incoming().userBUid)) ||
-          exists(/databases/$(database)/documents/leaderboardProfiles/$(incoming().userBUid))
-        );
+        incoming().updatedAt == request.time;
       allow update: if isSignedIn() &&
         isNotBanned() &&
         isValidId(threadId) &&
@@ -1300,13 +1285,7 @@ service cloud.firestore {
         incoming().fromUid == request.auth.uid &&
         incoming().status == 'pending' &&
         incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time &&
-        (
-          exists(/databases/$(database)/documents/chatProfiles/$(incoming().toUid)) ||
-          exists(/databases/$(database)/documents/users/$(incoming().toUid)) ||
-          exists(/databases/$(database)/documents/leaderboardProfiles/$(incoming().toUid)) ||
-          exists(/databases/$(database)/documents/users/$(request.auth.uid)/contacts/$(incoming().toUid))
-        );
+        incoming().updatedAt == request.time;
 
       allow update: if isSignedIn() &&
         isNotBanned() &&
@@ -1352,11 +1331,7 @@ service cloud.firestore {
         incoming().sdpAnswer == null &&
         incoming().endedAt == null &&
         incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time &&
-        (
-          exists(/databases/$(database)/documents/users/$(incoming().calleeUid)) ||
-          exists(/databases/$(database)/documents/chatProfiles/$(incoming().calleeUid))
-        );
+        incoming().updatedAt == request.time;
 
       allow update: if isSignedIn() &&
         isNotBanned() &&

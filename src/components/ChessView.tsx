@@ -1466,10 +1466,14 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
         forcePopupOnRetryRef.current = false;
       }
     } catch (err) {
-      forcePopupOnRetryRef.current = true;
-      setOnlineError(
-        err instanceof Error ? err.message : 'Google sign-in could not be completed.'
-      );
+      const msg = err instanceof Error ? err.message : 'Google sign-in could not be completed.';
+      if (msg.includes('Authorized domains')) {
+        setOnlineAuthNeeded(false);
+        forcePopupOnRetryRef.current = false;
+      } else {
+        forcePopupOnRetryRef.current = true;
+      }
+      setOnlineError(msg);
     } finally {
       setOnlineSigningIn(false);
     }
@@ -1703,7 +1707,7 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
         gameType: 'chess',
         gameTitle: 'Chess',
         sender: {
-          playerId,
+          playerId: auth.currentUser?.uid || playerId,
           displayName: playerName.trim() || profile?.displayName || user?.displayName || 'Player',
           avatarId: profile?.avatarId || 'melon_classic'
         },
@@ -4392,21 +4396,32 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
               {onlineError && (
                 <div className="px-2.5 py-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 text-[11px] text-rose-200 flex flex-col gap-1.5">
                   <span>{onlineError}</span>
-                  {onlineAuthNeeded && (
-                    <button
-                      type="button"
-                      onClick={handleGoogleSignInForOnline}
-                      disabled={onlineSigningIn}
-                      className="w-full py-1.5 px-2.5 rounded-md text-black font-extrabold text-[11px] cursor-pointer hover:opacity-95 disabled:opacity-60"
-                      style={{ backgroundColor: activeTheme.accent }}
-                    >
-                      {onlineSigningIn
-                        ? 'Signing in...'
-                        : user && !user.isAnonymous
-                        ? 'Refresh Sign-In & Retry'
-                        : 'Sign in with Google'}
-                    </button>
-                  )}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {onlineRoomCode && (
+                      <button
+                        type="button"
+                        onClick={() => handleCopyRoom('link')}
+                        className="py-1 px-2.5 rounded-md bg-white/15 hover:bg-white/25 text-white font-bold text-[11px] cursor-pointer"
+                      >
+                        {copiedType === 'link' ? 'Copied Link!' : `Copy Room ${onlineRoomCode} Link`}
+                      </button>
+                    )}
+                    {onlineAuthNeeded && (
+                      <button
+                        type="button"
+                        onClick={handleGoogleSignInForOnline}
+                        disabled={onlineSigningIn}
+                        className="flex-1 py-1.5 px-2.5 rounded-md text-black font-extrabold text-[11px] cursor-pointer hover:opacity-95 disabled:opacity-60"
+                        style={{ backgroundColor: activeTheme.accent }}
+                      >
+                        {onlineSigningIn
+                          ? 'Signing in...'
+                          : user && !user.isAnonymous
+                          ? 'Refresh Sign-In & Retry'
+                          : 'Sign in with Google'}
+                      </button>
+                    )}
+                  </div>
                 </div>
               )}
 

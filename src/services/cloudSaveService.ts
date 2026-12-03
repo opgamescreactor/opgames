@@ -463,6 +463,7 @@ export async function loginWithGoogle(): Promise<AppUser> {
   try {
     await ensureAuthPersistence();
     if (auth.currentUser && !auth.currentUser.isAnonymous) {
+      await auth.currentUser.getIdToken().catch(() => auth.currentUser?.getIdToken(true));
       const existingUser: AppUser = {
         uid: auth.currentUser.uid,
         displayName: auth.currentUser.displayName,
@@ -476,6 +477,7 @@ export async function loginWithGoogle(): Promise<AppUser> {
     }
 
     const cred = await signInWithPopup(auth, googleProvider);
+    await cred.user.getIdToken(true).catch(() => {});
     const appUser: AppUser = {
       uid: cred.user.uid,
       displayName: cred.user.displayName,

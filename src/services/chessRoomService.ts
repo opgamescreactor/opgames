@@ -23,7 +23,8 @@ import {
   OperationType,
   waitForAuthReady
 } from './firebase';
-import { markRememberedLogin } from './cloudSaveService';
+import { markRememberedLogin, syncInitialProfile } from './cloudSaveService';
+import { syncMyChatProfile } from './chatService';
 import {
   applyMove,
   chooseBotMove,
@@ -509,6 +510,20 @@ export async function signInGoogleForChess(forcePopup = false): Promise<string> 
       try {
         await auth.currentUser.getIdToken(true);
         void backupFirebaseAuthSession();
+        void syncInitialProfile({
+          uid: auth.currentUser.uid,
+          displayName: auth.currentUser.displayName,
+          email: auth.currentUser.email,
+          photoURL: auth.currentUser.photoURL,
+          isAnonymous: false
+        }).catch(() => {});
+        void syncMyChatProfile({
+          uid: auth.currentUser.uid,
+          displayName: auth.currentUser.displayName,
+          avatarId: 'melon_classic',
+          isOnline: true,
+          force: true
+        }).catch(() => {});
         return auth.currentUser.uid;
       } catch {
         // Token refresh failed; fall through to fresh Google sign-in popup
@@ -524,6 +539,20 @@ export async function signInGoogleForChess(forcePopup = false): Promise<string> 
       isAnonymous: false
     });
     void backupFirebaseAuthSession();
+    void syncInitialProfile({
+      uid: cred.user.uid,
+      displayName: cred.user.displayName,
+      email: cred.user.email,
+      photoURL: cred.user.photoURL,
+      isAnonymous: false
+    }).catch(() => {});
+    void syncMyChatProfile({
+      uid: cred.user.uid,
+      displayName: cred.user.displayName,
+      avatarId: 'melon_classic',
+      isOnline: true,
+      force: true
+    }).catch(() => {});
     return cred.user.uid;
   } catch (err: unknown) {
     const code = (err as { code?: string })?.code || '';

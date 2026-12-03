@@ -1093,7 +1093,7 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
         gameType: targetGame,
         gameTitle: getArcadeGameMeta(targetGame).name,
         sender: {
-          playerId,
+          playerId: auth.currentUser?.uid || playerId,
           displayName: playerName.trim() || profile?.displayName || user?.displayName || 'Player',
           avatarId: profile?.avatarId || 'melon_classic'
         },
@@ -1165,8 +1165,14 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
         forcePopupOnRetryRef.current = false;
       }
     } catch (err) {
-      forcePopupOnRetryRef.current = true;
-      setOnlineError(err instanceof Error ? err.message : 'Google sign-in failed.');
+      const msg = err instanceof Error ? err.message : 'Google sign-in failed.';
+      if (msg.includes('Authorized domains')) {
+        setOnlineAuthNeeded(false);
+        forcePopupOnRetryRef.current = false;
+      } else {
+        forcePopupOnRetryRef.current = true;
+      }
+      setOnlineError(msg);
     } finally {
       setIsSigningIn(false);
     }
@@ -2368,19 +2374,31 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
                 {onlineError && (
                   <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/35 text-xs text-rose-200 flex flex-col gap-2">
                     <span>{onlineError}</span>
-                    {onlineAuthNeeded && (
-                      <button
-                        onClick={handleGoogleSignIn}
-                        disabled={isSigningIn}
-                        className="px-3 py-1.5 rounded-lg bg-white text-slate-900 font-extrabold text-xs cursor-pointer hover:bg-slate-100 self-start"
-                      >
-                        {isSigningIn
-                          ? 'Signing in...'
-                          : user && !user.isAnonymous
-                          ? 'Refresh Sign-In & Retry'
-                          : 'Sign in with Google'}
-                      </button>
-                    )}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {roomCode && (
+                        <button
+                          type="button"
+                          onClick={() => handleCopy(inviteUrl, 'link')}
+                          className="px-3 py-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-white font-bold text-xs cursor-pointer"
+                        >
+                          {copiedType === 'link' ? 'Copied Link!' : `Copy Room ${roomCode} Link`}
+                        </button>
+                      )}
+                      {onlineAuthNeeded && (
+                        <button
+                          type="button"
+                          onClick={handleGoogleSignIn}
+                          disabled={isSigningIn}
+                          className="px-3 py-1.5 rounded-lg bg-white text-slate-900 font-extrabold text-xs cursor-pointer hover:bg-slate-100"
+                        >
+                          {isSigningIn
+                            ? 'Signing in...'
+                            : user && !user.isAnonymous
+                            ? 'Refresh Sign-In & Retry'
+                            : 'Sign in with Google'}
+                        </button>
+                      )}
+                    </div>
                   </div>
                 )}
 

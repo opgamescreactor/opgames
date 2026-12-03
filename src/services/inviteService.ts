@@ -116,7 +116,13 @@ export async function sendGameInvite(params: {
   try {
     await liveUser.getIdToken();
   } catch {
-    throw new Error('Your sign-in session expired. Please sign in again to send game invites.');
+    try {
+      await liveUser.getIdToken(true);
+    } catch {
+      const authErr = new Error('Your sign-in session expired. Please sign in once to send game invites.');
+      authErr.name = 'InviteAuthRequiredError';
+      throw authErr;
+    }
   }
 
   try {

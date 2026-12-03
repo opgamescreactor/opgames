@@ -429,24 +429,39 @@ export function formatFriendlyFirestoreError(
   const lower = raw.toLowerCase();
   const pathLower = path.toLowerCase();
   if (!lower) return fallback;
+  const hasSignedInUser = Boolean(auth.currentUser?.uid);
+  if (lower.includes('auth/unauthorized-domain')) {
+    const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+    return `Domain "${host}" needs to be added to Firebase Console -> Authentication -> Settings -> Authorized domains.`;
+  }
   if (
     lower.includes('missing or insufficient permissions') ||
     lower.includes('permission-denied') ||
     lower.includes('permission denied')
   ) {
     if (pathLower.includes('gameinvites')) {
-      return 'Could not deliver invite to that player — please sign in again or share your room code directly.';
+      return hasSignedInUser
+        ? 'Could not deliver direct invite right now — copy the room link or share your room code instead.'
+        : 'Sign in with Google once to send direct invites, or share your room code.';
     }
     if (pathLower.includes('chessrooms') || pathLower.includes('arcaderooms')) {
-      return 'Could not create or access the game room — please sign in again or retry.';
+      return hasSignedInUser
+        ? 'Could not create or access that game room — please retry or share a fresh room code.'
+        : 'Sign in with Google once to create or join online game rooms.';
     }
     if (pathLower.includes('parties') || pathLower.includes('partyinvites')) {
-      return 'Could not update party or send party invite — please sign in again or retry.';
+      return hasSignedInUser
+        ? 'Could not update party or send party invite right now — please retry.'
+        : 'Sign in with Google once to update your party or send party invites.';
     }
     if (pathLower.includes('chatthreads') || pathLower.includes('chatmessages') || pathLower.includes('groupchats')) {
-      return 'Could not send chat message due to permissions — please sign in again or retry.';
+      return hasSignedInUser
+        ? 'Could not sync chat message right now — please retry.'
+        : 'Sign in with Google once to send chat messages.';
     }
-    return 'Could not complete action due to room or account permissions — please sign in again or retry.';
+    return hasSignedInUser
+      ? 'Could not complete action right now — please retry or share your room code.'
+      : 'Sign in with Google once to use online features.';
   }
   if (lower.includes('offline') || lower.includes('network') || lower.includes('unavailable')) {
     return 'Reconnecting to server — please check your connection.';
