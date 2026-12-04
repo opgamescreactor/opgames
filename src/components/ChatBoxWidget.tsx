@@ -847,20 +847,28 @@ export const ChatBoxWidget: React.FC<ChatBoxWidgetProps> = ({
   const handleRefreshAndRetryInvite = async () => {
     if (!failedInviteOption || isRefreshingChatAuth) return;
     const option = failedInviteOption;
-    const shouldForcePopup = forceChatPopupRetry;
+    const shouldForcePopup =
+      forceChatPopupRetry || !auth.currentUser || auth.currentUser.isAnonymous;
     setIsRefreshingChatAuth(true);
     setChatError(null);
+    setFailedInviteOption(null);
     try {
       await refreshGoogleAuthForInvite(option.gameKind, shouldForcePopup);
-      setForceChatPopupRetry(!shouldForcePopup);
+      setForceChatPopupRetry(true);
       if (option.scope === 'group') {
         await handleInviteGroupToGame(option);
       } else {
         await handleInvitePartnerToGame(option);
       }
     } catch (err) {
-      setForceChatPopupRetry(true);
-      setChatError(err instanceof Error ? err.message : 'Google sign-in could not be completed.');
+      const msg = err instanceof Error ? err.message : 'Google sign-in could not be completed.';
+      if (!msg.includes('Authorized domains')) {
+        setForceChatPopupRetry(true);
+        setFailedInviteOption(option);
+      } else {
+        setForceChatPopupRetry(false);
+      }
+      setChatError(msg);
     } finally {
       setIsRefreshingChatAuth(false);
     }

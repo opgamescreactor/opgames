@@ -304,8 +304,10 @@ function sanitizeAvatarId(avatarId: string | null | undefined): string {
 }
 
 function sanitizeFriendCodeOrNull(raw: unknown, uid: string): string | null {
-  const clean = typeof raw === 'string' ? raw.trim().slice(0, 16) : '';
-  if (clean.length >= 4) return clean;
+  const clean = typeof raw === 'string'
+    ? raw.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 16)
+    : '';
+  if (clean.length >= 4 && /^[A-Z0-9-]+$/.test(clean)) return clean;
   return deriveFriendCode(uid);
 }
 
@@ -935,7 +937,7 @@ export async function sendDirectMessage(params: {
   text: string;
   clientMessageId?: string;
 }): Promise<string> {
-  const cleanText = String(params.text || '').trim().slice(0, 1000);
+  const cleanText = clampUtf8Bytes(params.text, 1000, '');
   if (!cleanText) return '';
 
   const { myProfile, targetProfile } = params;
@@ -955,7 +957,7 @@ export async function sendDirectMessage(params: {
   const userA = isMeA ? myProfile : targetProfile;
   const userB = isMeA ? targetProfile : myProfile;
 
-  const previewText = cleanText.slice(0, 300);
+  const previewText = clampUtf8Bytes(cleanText, 300, 'Message');
   const userAName = sanitizeDisplayName(userA.displayName, meta.userAUid);
   const userBName = sanitizeDisplayName(userB.displayName, meta.userBUid);
   const userAAvatarId = sanitizeAvatarId(userA.avatarId);
@@ -1113,11 +1115,11 @@ export async function createGroupChat(params: {
     throw new Error('Sign in with Firebase first to create a group chat.');
   }
 
-  const cleanName = String(params.name || '').trim().slice(0, 48);
+  const cleanName = clampUtf8Bytes(params.name, 48, '');
   if (!cleanName) {
     throw new Error('Enter a name for your group chat.');
   }
-  const cleanEmoji = String(params.avatarEmoji || '🍉').trim().slice(0, 16) || '🍉';
+  const cleanEmoji = clampUtf8Bytes(params.avatarEmoji, 16, '🍉');
 
   const { members, memberUids } = sanitizeGroupMembers([
     params.creator,
@@ -1129,6 +1131,7 @@ export async function createGroupChat(params: {
   }
 
   const creatorName = sanitizeDisplayName(params.creator.displayName, params.creator.uid);
+  const createdPreviewText = clampUtf8Bytes(`${creatorName} created the group`, 300, 'Group created');
 
   const createViaServer = async (idOverride?: string) =>
     createServerGroupChat({
@@ -1137,7 +1140,7 @@ export async function createGroupChat(params: {
       name: cleanName,
       avatarEmoji: cleanEmoji,
       invitedMembers: members.slice(1),
-      lastMessageText: `${creatorName} created the group`
+      lastMessageText: createdPreviewText
     });
 
   if (isFirestoreQuotaCooldownActive()) {
@@ -1155,7 +1158,7 @@ export async function createGroupChat(params: {
     creatorUid: params.creator.uid,
     memberUids,
     members,
-    lastMessageText: `${creatorName} created the group`,
+    lastMessageText: createdPreviewText,
     lastMessageSenderUid: params.creator.uid,
     lastMessageSenderName: creatorName,
     createdAt: serverTimestamp(),
@@ -1351,7 +1354,7 @@ export async function sendGroupMessageWithResolution(params: {
   inviteRoomCode?: string | null;
   clientMessageId?: string;
 }): Promise<SendGroupMessageResult> {
-  const cleanText = String(params.text || '').trim().slice(0, 1000);
+  const cleanText = clampUtf8Bytes(params.text, 1000, '');
   if (!cleanText) {
     return { messageId: '', resolvedGroupId: params.groupId };
   }
@@ -1366,7 +1369,7 @@ export async function sendGroupMessageWithResolution(params: {
   const cleanRoomCode = params.inviteRoomCode
     ? String(params.inviteRoomCode).trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8) || null
     : null;
-  const previewText = cleanText.slice(0, 300);
+  const previewText = clampUtf8Bytes(cleanText, 300, 'Message');
 
   const memberSeed: GroupMemberSummary[] = [
     {
@@ -1427,8 +1430,8 @@ export async function sendGroupMessageWithResolution(params: {
     memberUids: targetMemberUids,
     text: cleanText,
     inviteGameKind: params.inviteGameKind || null,
-    inviteGameType: params.inviteGameType ? String(params.inviteGameType).slice(0, 32) : null,
-    inviteGameTitle: params.inviteGameTitle ? String(params.inviteGameTitle).slice(0, 64) : null,
+    inviteGameType: params.inviteGameType ? clampUtf8Bytes(params.inviteGameType, 32, 'chess') : null,
+    inviteGameTitle: params.inviteGameTitle ? clampUtf8Bytes(params.inviteGameTitle, 64, 'Game') : null,
     inviteRoomCode: cleanRoomCode,
     createdAt: serverTimestamp()
   });
@@ -1449,8 +1452,8 @@ export async function sendGroupMessageWithResolution(params: {
     if (sanitized.memberUids.length < 2) {
       throw new Error('Add at least 1 other online player to sync this group chat.');
     }
-    const cleanName = String(params.groupName || 'Squad Group').trim().slice(0, 48) || 'Squad Group';
-    const cleanEmoji = String(params.groupEmoji || '🍉').trim().slice(0, 16) || '🍉';
+    const cleanName = clampUtf8Bytes(params.groupName, 48, 'Squad Group');
+    const cleanEmoji = clampUtf8Bytes(params.groupEmoji, 16, '🍉');
     const groupPayload = {
       id: targetGroupId,
       name: cleanName,
@@ -1576,7 +1579,11 @@ export async function addMembersToGroupChat(
       memberUids,
       ...(addedCount > 0 && actorName
         ? {
-            lastMessageText: `${sanitizeDisplayName(actorName, myUid)} added ${addedCount} member${addedCount > 1 ? 's' : ''}`,
+            lastMessageText: clampUtf8Bytes(
+              `${sanitizeDisplayName(actorName, myUid)} added ${addedCount} member${addedCount > 1 ? 's' : ''}`,
+              300,
+              'Added member'
+            ),
             lastMessageSenderUid: myUid,
             lastMessageSenderName: sanitizeDisplayName(actorName, myUid)
           }
@@ -1663,9 +1670,9 @@ export async function renameGroupChat(
   avatarEmoji: string
 ): Promise<void> {
   if (!auth.currentUser?.uid) throw new Error('Sign in first to edit group settings.');
-  const cleanName = String(name || '').trim().slice(0, 48);
+  const cleanName = clampUtf8Bytes(name, 48, '');
   if (!cleanName) throw new Error('Group name cannot be empty.');
-  const cleanEmoji = String(avatarEmoji || '🍉').trim().slice(0, 16) || '🍉';
+  const cleanEmoji = clampUtf8Bytes(avatarEmoji, 16, '🍉');
 
   if (groupId.startsWith('grp_srv_') || isFirestoreQuotaCooldownActive()) {
     await renameServerGroupChat(groupId, cleanName, cleanEmoji);

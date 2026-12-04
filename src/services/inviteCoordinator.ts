@@ -139,7 +139,7 @@ export async function verifyLiveFirebaseInviteAuth(
         }
         return current.uid;
       } catch {
-        // Fall through to sign-in prompt
+        // Fall through to sign-in prompt when token refresh fails
       }
     }
   }
@@ -155,7 +155,7 @@ export async function verifyLiveFirebaseInviteAuth(
 
 export async function refreshGoogleAuthForInvite(
   gameKind: InviteGameKind,
-  forcePopup: boolean
+  forcePopup = true
 ): Promise<string> {
   if (gameKind === 'chess') {
     return signInGoogleForChess(forcePopup);
@@ -438,6 +438,7 @@ export async function sendGameInviteWithRoom(params: {
     const authNeeded =
       errCode !== 'auth/unauthorized-domain' &&
       (!auth.currentUser?.uid ||
+        errCode.startsWith('auth/') ||
         err instanceof ChessAuthRequiredError ||
         err instanceof ArcadeAuthRequiredError ||
         isServerAuthError(err) ||
@@ -730,6 +731,7 @@ export async function sendGroupGameInvite(params: {
     const authNeeded =
       errCode !== 'auth/unauthorized-domain' &&
       (!auth.currentUser?.uid ||
+        errCode.startsWith('auth/') ||
         err instanceof ChessAuthRequiredError ||
         err instanceof ArcadeAuthRequiredError ||
         isServerAuthError(err) ||

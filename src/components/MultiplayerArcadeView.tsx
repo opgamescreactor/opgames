@@ -1152,13 +1152,14 @@ export const MultiplayerArcadeView: React.FC<MultiplayerArcadeViewProps> = ({ ac
   const handleGoogleSignIn = async () => {
     setIsSigningIn(true);
     setOnlineError(null);
-    const shouldForcePopup = forcePopupOnRetryRef.current;
+    const shouldForcePopup =
+      forcePopupOnRetryRef.current || !auth.currentUser || auth.currentUser.isAnonymous;
     try {
       await signInGoogleForArcade(shouldForcePopup);
       setOnlineAuthNeeded(false);
       const pending = pendingAuthActionRef.current;
       pendingAuthActionRef.current = null;
-      forcePopupOnRetryRef.current = !shouldForcePopup;
+      forcePopupOnRetryRef.current = true;
       if (pending?.kind === 'create') {
         await createViaFirestore(selectedGame);
       } else if (pending?.kind === 'join') {

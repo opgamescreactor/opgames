@@ -505,10 +505,10 @@ export async function ensureChessFirebaseUid(): Promise<string> {
 
 export async function signInGoogleForChess(forcePopup = false): Promise<string> {
   try {
-    await ensureAuthPersistence();
     if (!forcePopup && auth.currentUser && !auth.currentUser.isAnonymous) {
       try {
         await auth.currentUser.getIdToken(true);
+        void ensureAuthPersistence();
         void backupFirebaseAuthSession();
         void syncInitialProfile({
           uid: auth.currentUser.uid,
@@ -530,6 +530,7 @@ export async function signInGoogleForChess(forcePopup = false): Promise<string> 
       }
     }
     const cred = await signInWithPopup(auth, googleProvider);
+    void ensureAuthPersistence();
     await cred.user.getIdToken(true);
     markRememberedLogin({
       uid: cred.user.uid,
@@ -622,6 +623,12 @@ export async function createFirestoreChessRoom(params: {
     blackSeats = filled.blackSeats;
   }
 
+  const isClassic1v1 =
+    teamMode === '1v1' &&
+    !params.fillBots &&
+    !params.presetWhiteSeats &&
+    !params.presetBlackSeats;
+
   const meta = computeChessMetaFields({
     teamMode,
     whiteSeats,
@@ -629,6 +636,18 @@ export async function createFirestoreChessRoom(params: {
     turn: 'w',
     moveCount: 0
   });
+
+  const roomOwnershipFields = isClassic1v1
+    ? {
+        status: 'waiting' as const,
+        whiteAuthUid: resolvedColor === 'w' ? uid : null,
+        whitePlayerId: resolvedColor === 'w' ? safePlayerId : null,
+        whiteName: resolvedColor === 'w' ? safeName : null,
+        blackAuthUid: resolvedColor === 'b' ? uid : null,
+        blackPlayerId: resolvedColor === 'b' ? safePlayerId : null,
+        blackName: resolvedColor === 'b' ? safeName : null
+      }
+    : meta;
 
   let didRefreshToken = false;
 
@@ -677,7 +696,7 @@ export async function createFirestoreChessRoom(params: {
     const payload = {
       code,
       creatorAuthUid: uid,
-      ...meta,
+      ...roomOwnershipFields,
       timeControlId: tc.id.slice(0, 16),
       baseMs,
       incMs,
@@ -741,7 +760,7 @@ export async function joinFirestoreChessRoom(params: {
   }
 
   const safeName = sanitizePlayerName(params.playerName);
-  const safePlayerId = String(params.playerId || uid).trim().slice(0, 64) || uid;
+  const safePlayerId = clampUtf8Bytes(params.playerId, 64, uid);
   const roomRef = doc(db, CHESS_ROOMS_COLLECTION, cleanCode);
   const path = `${CHESS_ROOMS_COLLECTION}/${cleanCode}`;
 
@@ -757,6 +776,7 @@ export async function joinFirestoreChessRoom(params: {
         return data;
       }
 
+      const hasTeamSchema = Boolean(data.teamMode || Array.isArray(data.whiteSeats));
       const { teamMode, whiteSeats, blackSeats } = resolveChessDocSeats(data);
       const moveCount = Array.isArray(data.moves) ? data.moves.length : 0;
 
@@ -781,8 +801,19 @@ export async function joinFirestoreChessRoom(params: {
           turn: data.turn,
           moveCount
         });
-        tx.update(roomRef, { ...meta, updatedAt: serverTimestamp() });
-        return { ...data, ...meta } as FirestoreChessRoomDoc;
+        const updateFields = hasTeamSchema
+          ? meta
+          : {
+              whiteAuthUid: meta.whiteAuthUid,
+              whitePlayerId: meta.whitePlayerId,
+              whiteName: meta.whiteName,
+              blackAuthUid: meta.blackAuthUid,
+              blackPlayerId: meta.blackPlayerId,
+              blackName: meta.blackName,
+              status: meta.status
+            };
+        tx.update(roomRef, { ...updateFields, updatedAt: serverTimestamp() });
+        return { ...data, ...updateFields } as FirestoreChessRoomDoc;
       }
 
       const wOpen = whiteSeats.findIndex(s => s.kind === 'open');
@@ -843,8 +874,19 @@ export async function joinFirestoreChessRoom(params: {
         turn: data.turn,
         moveCount
       });
-      tx.update(roomRef, { ...meta, updatedAt: serverTimestamp() });
-      return { ...data, ...meta } as FirestoreChessRoomDoc;
+      const updateFields = hasTeamSchema
+        ? meta
+        : {
+            whiteAuthUid: meta.whiteAuthUid,
+            whitePlayerId: meta.whitePlayerId,
+            whiteName: meta.whiteName,
+            blackAuthUid: meta.blackAuthUid,
+            blackPlayerId: meta.blackPlayerId,
+            blackName: meta.blackName,
+            status: meta.status
+          };
+      tx.update(roomRef, { ...updateFields, updatedAt: serverTimestamp() });
+      return { ...data, ...updateFields } as FirestoreChessRoomDoc;
     });
 
     latestRoomDocCache.set(cleanCode, finalDoc);
@@ -894,7 +936,7 @@ export async function switchFirestoreChessTeam(params: {
   const roomRef = doc(db, CHESS_ROOMS_COLLECTION, cleanCode);
   const path = `${CHESS_ROOMS_COLLECTION}/${cleanCode}`;
   const safeName = sanitizePlayerName(params.playerName);
-  const safePlayerId = String(params.playerId || uid).trim().slice(0, 64) || uid;
+  const safePlayerId = clampUtf8Bytes(params.playerId, 64, uid);
 
   try {
     await runTransaction(db, async (tx) => {
@@ -903,6 +945,7 @@ export async function switchFirestoreChessTeam(params: {
       const data = snap.data() as FirestoreChessRoomDoc;
       if (data.status === 'finished' || (data.moves?.length || 0) > 0) return;
 
+      const hasTeamSchema = Boolean(data.teamMode || Array.isArray(data.whiteSeats));
       const { teamMode, whiteSeats, blackSeats } = resolveChessDocSeats(data);
       const current = findSeatForUser(whiteSeats, blackSeats, uid, safePlayerId);
       const targetList = params.targetColor === 'w' ? whiteSeats : blackSeats;
@@ -926,7 +969,18 @@ export async function switchFirestoreChessTeam(params: {
         turn: data.turn,
         moveCount: 0
       });
-      tx.update(roomRef, { ...meta, updatedAt: serverTimestamp() });
+      const updateFields = hasTeamSchema
+        ? meta
+        : {
+            whiteAuthUid: meta.whiteAuthUid,
+            whitePlayerId: meta.whitePlayerId,
+            whiteName: meta.whiteName,
+            blackAuthUid: meta.blackAuthUid,
+            blackPlayerId: meta.blackPlayerId,
+            blackName: meta.blackName,
+            status: meta.status
+          };
+      tx.update(roomRef, { ...updateFields, updatedAt: serverTimestamp() });
     });
   } catch (err) {
     if (isPermissionDeniedError(err)) {

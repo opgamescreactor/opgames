@@ -308,19 +308,22 @@ export const InviteModal: React.FC<InviteModalProps> = ({
   const handleRefreshAndRetry = async () => {
     if (!feedback?.retryTarget || isRefreshingAuth) return;
     const retryTarget = feedback.retryTarget;
-    const shouldForcePopup = forcePopupNext;
+    const shouldForcePopup =
+      forcePopupNext || !auth.currentUser || auth.currentUser.isAnonymous;
     setIsRefreshingAuth(true);
     try {
       await refreshGoogleAuthForInvite(selectedGame.gameKind, shouldForcePopup);
-      setForcePopupNext(!shouldForcePopup);
+      setForcePopupNext(true);
       await handleSendInvite(retryTarget);
     } catch (err) {
-      setForcePopupNext(true);
+      const msg = err instanceof Error ? err.message : 'Google sign-in could not be completed.';
+      const domainBlocked = msg.includes('Authorized domains');
+      setForcePopupNext(!domainBlocked);
       setFeedback({
         kind: 'error',
-        text: err instanceof Error ? err.message : 'Google sign-in could not be completed.',
-        authNeeded: true,
-        retryTarget
+        text: msg,
+        authNeeded: !domainBlocked,
+        retryTarget: domainBlocked ? undefined : retryTarget
       });
     } finally {
       setIsRefreshingAuth(false);

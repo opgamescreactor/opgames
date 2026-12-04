@@ -461,9 +461,9 @@ export function getOrCreateLocalGuest(customName?: string): AppUser {
 
 export async function loginWithGoogle(): Promise<AppUser> {
   try {
-    await ensureAuthPersistence();
     if (auth.currentUser && !auth.currentUser.isAnonymous) {
       await auth.currentUser.getIdToken().catch(() => auth.currentUser?.getIdToken(true));
+      void ensureAuthPersistence();
       const existingUser: AppUser = {
         uid: auth.currentUser.uid,
         displayName: auth.currentUser.displayName,
@@ -477,6 +477,7 @@ export async function loginWithGoogle(): Promise<AppUser> {
     }
 
     const cred = await signInWithPopup(auth, googleProvider);
+    void ensureAuthPersistence();
     await cred.user.getIdToken(true).catch(() => {});
     const appUser: AppUser = {
       uid: cred.user.uid,

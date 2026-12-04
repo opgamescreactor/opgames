@@ -405,10 +405,10 @@ export async function ensureArcadeFirebaseUid(): Promise<string> {
 
 export async function signInGoogleForArcade(forcePopup = false): Promise<string> {
   try {
-    await ensureAuthPersistence();
     if (!forcePopup && auth.currentUser && !auth.currentUser.isAnonymous) {
       try {
         await auth.currentUser.getIdToken(true);
+        void ensureAuthPersistence();
         void backupFirebaseAuthSession();
         void syncInitialProfile({
           uid: auth.currentUser.uid,
@@ -430,6 +430,7 @@ export async function signInGoogleForArcade(forcePopup = false): Promise<string>
       }
     }
     const cred = await signInWithPopup(auth, googleProvider);
+    void ensureAuthPersistence();
     await cred.user.getIdToken(true);
     markRememberedLogin({
       uid: cred.user.uid,
@@ -521,6 +522,12 @@ export async function createFirestoreArcadeRoom(params: {
     team2Seats = filled.team2Seats;
   }
 
+  const isClassic1v1 =
+    teamMode === '1v1' &&
+    !params.fillBots &&
+    !params.presetTeam1Seats &&
+    !params.presetTeam2Seats;
+
   const meta = computeArcadeMetaFields({
     teamMode,
     team1Seats,
@@ -528,6 +535,18 @@ export async function createFirestoreArcadeRoom(params: {
     turn: 'p1',
     teamTurnCounts: { p1: 0, p2: 0 }
   });
+
+  const roomOwnershipFields = isClassic1v1
+    ? {
+        status: 'waiting' as const,
+        p1AuthUid: resolvedSeat === 'p1' ? uid : null,
+        p1PlayerId: resolvedSeat === 'p1' ? safePlayerId : null,
+        p1Name: resolvedSeat === 'p1' ? safeName : null,
+        p2AuthUid: resolvedSeat === 'p2' ? uid : null,
+        p2PlayerId: resolvedSeat === 'p2' ? safePlayerId : null,
+        p2Name: resolvedSeat === 'p2' ? safeName : null
+      }
+    : meta;
 
   let didRefreshToken = false;
 
@@ -574,7 +593,7 @@ export async function createFirestoreArcadeRoom(params: {
       code,
       gameType: params.gameType,
       creatorAuthUid: uid,
-      ...meta,
+      ...roomOwnershipFields,
       moves: [],
       turn: 'p1',
       winner: null,
@@ -630,7 +649,7 @@ export async function joinFirestoreArcadeRoom(params: {
   }
 
   const safeName = sanitizeArcadePlayerName(params.playerName);
-  const safePlayerId = String(params.playerId || uid).trim().slice(0, 64) || uid;
+  const safePlayerId = clampUtf8Bytes(params.playerId, 64, uid);
   const roomRef = doc(db, ARCADE_ROOMS_COLLECTION, cleanCode);
   const path = `${ARCADE_ROOMS_COLLECTION}/${cleanCode}`;
 
@@ -646,6 +665,7 @@ export async function joinFirestoreArcadeRoom(params: {
         return data;
       }
 
+      const hasTeamSchema = Boolean(data.teamMode || Array.isArray(data.team1Seats));
       const safeGameType: ArcadeGameType = isValidArcadeGameType(data.gameType)
         ? data.gameType
         : 'connect4';
@@ -682,8 +702,19 @@ export async function joinFirestoreArcadeRoom(params: {
           turn: data.turn,
           teamTurnCounts
         });
-        tx.update(roomRef, { ...meta, updatedAt: serverTimestamp() });
-        return { ...data, ...meta } as FirestoreArcadeRoomDoc;
+        const updateFields = hasTeamSchema
+          ? meta
+          : {
+              p1AuthUid: meta.p1AuthUid,
+              p1PlayerId: meta.p1PlayerId,
+              p1Name: meta.p1Name,
+              p2AuthUid: meta.p2AuthUid,
+              p2PlayerId: meta.p2PlayerId,
+              p2Name: meta.p2Name,
+              status: meta.status
+            };
+        tx.update(roomRef, { ...updateFields, updatedAt: serverTimestamp() });
+        return { ...data, ...updateFields } as FirestoreArcadeRoomDoc;
       }
 
       const t1Open = team1Seats.findIndex(s => s.kind === 'open');
@@ -748,8 +779,19 @@ export async function joinFirestoreArcadeRoom(params: {
         turn: data.turn,
         teamTurnCounts
       });
-      tx.update(roomRef, { ...meta, updatedAt: serverTimestamp() });
-      return { ...data, ...meta } as FirestoreArcadeRoomDoc;
+      const updateFields = hasTeamSchema
+        ? meta
+        : {
+            p1AuthUid: meta.p1AuthUid,
+            p1PlayerId: meta.p1PlayerId,
+            p1Name: meta.p1Name,
+            p2AuthUid: meta.p2AuthUid,
+            p2PlayerId: meta.p2PlayerId,
+            p2Name: meta.p2Name,
+            status: meta.status
+          };
+      tx.update(roomRef, { ...updateFields, updatedAt: serverTimestamp() });
+      return { ...data, ...updateFields } as FirestoreArcadeRoomDoc;
     });
 
     latestArcadeRoomDocCache.set(cleanCode, finalDoc);
@@ -799,7 +841,7 @@ export async function switchFirestoreArcadeTeam(params: {
   const roomRef = doc(db, ARCADE_ROOMS_COLLECTION, cleanCode);
   const path = `${ARCADE_ROOMS_COLLECTION}/${cleanCode}`;
   const safeName = sanitizeArcadePlayerName(params.playerName);
-  const safePlayerId = String(params.playerId || uid).trim().slice(0, 64) || uid;
+  const safePlayerId = clampUtf8Bytes(params.playerId, 64, uid);
 
   try {
     await runTransaction(db, async (tx) => {
@@ -808,6 +850,7 @@ export async function switchFirestoreArcadeTeam(params: {
       const data = snap.data() as FirestoreArcadeRoomDoc;
       if (data.status === 'finished' || (data.moves?.length || 0) > 0) return;
 
+      const hasTeamSchema = Boolean(data.teamMode || Array.isArray(data.team1Seats));
       const { teamMode, team1Seats, team2Seats } = resolveDocSeats(data);
       const current = findSeatForUser(team1Seats, team2Seats, uid, safePlayerId);
       const targetList = params.targetTeam === 'p1' ? team1Seats : team2Seats;
@@ -831,7 +874,18 @@ export async function switchFirestoreArcadeTeam(params: {
         turn: data.turn,
         teamTurnCounts: { p1: 0, p2: 0 }
       });
-      tx.update(roomRef, { ...meta, updatedAt: serverTimestamp() });
+      const updateFields = hasTeamSchema
+        ? meta
+        : {
+            p1AuthUid: meta.p1AuthUid,
+            p1PlayerId: meta.p1PlayerId,
+            p1Name: meta.p1Name,
+            p2AuthUid: meta.p2AuthUid,
+            p2PlayerId: meta.p2PlayerId,
+            p2Name: meta.p2Name,
+            status: meta.status
+          };
+      tx.update(roomRef, { ...updateFields, updatedAt: serverTimestamp() });
     });
   } catch (err) {
     if (isPermissionDeniedError(err)) {
