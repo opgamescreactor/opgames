@@ -22,7 +22,8 @@ import {
   isFirestoreQuotaCooldownActive,
   isFirestoreQuotaError,
   markFirestoreQuotaCooldown,
-  OperationType
+  OperationType,
+  withFirestoreNetworkRecovery
 } from './firebase';
 
 import { clampUtf8Bytes } from '../utils/teamModes';
@@ -46,8 +47,8 @@ const GROUP_CHATS_COLLECTION = 'groupChats';
 const FRIEND_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const DISCOVERABLE_PREF_KEY = 'owen_chat_discoverable';
 const ONLINE_FRESHNESS_MS = 14 * 60 * 1000;
-const PRESENCE_SYNC_COOLDOWN_MS = 4 * 60 * 1000;
-const DIRECTORY_CACHE_TTL_MS = 10 * 60 * 1000;
+const PRESENCE_SYNC_COOLDOWN_MS = 90 * 1000;
+const DIRECTORY_CACHE_TTL_MS = 20 * 1000;
 const DIRECTORY_STORAGE_KEY = 'owen_dir_cache_v1';
 const CONTACTS_STORAGE_PREFIX = 'owen_contacts_cache_v1_';
 const THREADS_STORAGE_PREFIX = 'owen_threads_cache_v1_';
@@ -91,8 +92,13 @@ const initialDirCache = readLocalCache<{ fetchedAt?: number; list?: ChatProfile[
 let cachedDirectoryProfiles: ChatProfile[] = Array.isArray(initialDirCache?.list)
   ? initialDirCache!.list!
   : [];
-let cachedDirectoryFetchedAt =
-  typeof initialDirCache?.fetchedAt === 'number' ? initialDirCache.fetchedAt : 0;
+// Start at 0 on fresh boot so first directory load always queries live online statuses
+let cachedDirectoryFetchedAt = 0;
+let inflightDirectoryFetch: Promise<ChatProfile[]> | null = null;
+
+export function getCachedDirectoryProfiles(): ChatProfile[] {
+  return cachedDirectoryProfiles;
+}
 
 export function createChatMessageId(): string {
   return `msg_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -254,9 +260,13 @@ export function timestampToMs(val: unknown): number {
   return 0;
 }
 
-export function isProfileOnlineNow(profile: Pick<ChatProfile, 'isOnline' | 'lastSeenAt'>): boolean {
+export function isProfileOnlineNow(
+  profile: Pick<ChatProfile, 'isOnline' | 'lastSeenAt'> & { updatedAt?: unknown }
+): boolean {
   if (!profile.isOnline) return false;
-  const ms = timestampToMs(profile.lastSeenAt);
+  const lastSeenMs = timestampToMs(profile.lastSeenAt);
+  const updatedMs = timestampToMs(profile.updatedAt);
+  const ms = Math.max(lastSeenMs, updatedMs);
   if (!ms) return true; // serverTimestamp pending locally
   return Date.now() - ms < ONLINE_FRESHNESS_MS;
 }
@@ -363,39 +373,43 @@ export async function syncMyChatProfile(params: {
   try {
     if (knownChatProfileExists.has(uid)) {
       try {
-        await updateDoc(ref, {
-          displayName: payload.displayName,
-          friendCode: payload.friendCode,
-          avatarId: payload.avatarId,
-          discoverable: payload.discoverable,
-          isOnline: payload.isOnline,
-          lastSeenAt: serverTimestamp(),
-          updatedAt: serverTimestamp()
-        });
+        await withFirestoreNetworkRecovery(() =>
+          updateDoc(ref, {
+            displayName: payload.displayName,
+            friendCode: payload.friendCode,
+            avatarId: payload.avatarId,
+            discoverable: payload.discoverable,
+            isOnline: payload.isOnline,
+            lastSeenAt: serverTimestamp(),
+            updatedAt: serverTimestamp()
+          })
+        );
       } catch (updErr) {
         const code = (updErr as { code?: string } | null)?.code;
         if (code === 'not-found') {
           knownChatProfileExists.delete(uid);
-          await setDoc(ref, payload);
+          await withFirestoreNetworkRecovery(() => setDoc(ref, payload));
           knownChatProfileExists.add(uid);
         } else {
           throw updErr;
         }
       }
     } else {
-      const existingSnap = await getDoc(ref);
+      const existingSnap = await withFirestoreNetworkRecovery(() => getDoc(ref));
       if (existingSnap.exists()) {
-        await updateDoc(ref, {
-          displayName: payload.displayName,
-          friendCode: payload.friendCode,
-          avatarId: payload.avatarId,
-          discoverable: payload.discoverable,
-          isOnline: payload.isOnline,
-          lastSeenAt: serverTimestamp(),
-          updatedAt: serverTimestamp()
-        });
+        await withFirestoreNetworkRecovery(() =>
+          updateDoc(ref, {
+            displayName: payload.displayName,
+            friendCode: payload.friendCode,
+            avatarId: payload.avatarId,
+            discoverable: payload.discoverable,
+            isOnline: payload.isOnline,
+            lastSeenAt: serverTimestamp(),
+            updatedAt: serverTimestamp()
+          })
+        );
       } else {
-        await setDoc(ref, payload);
+        await withFirestoreNetworkRecovery(() => setDoc(ref, payload));
       }
       knownChatProfileExists.add(uid);
     }
@@ -436,15 +450,19 @@ export async function setMyChatOffline(uid: string): Promise<void> {
 }
 
 /**
- * Fetches discoverable profiles once via cached getDocs rather than holding an
- * open collection-wide onSnapshot fanout across all idle sessions.
+ * Fetches discoverable profiles (plus any added contacts missing from the first 100)
+ * using short-TTL caching and automatic Firestore network recovery.
  */
-export async function fetchDiscoverableProfilesCached(force = false): Promise<ChatProfile[]> {
+export async function fetchDiscoverableProfilesCached(
+  force = false,
+  contactUids: string[] = []
+): Promise<ChatProfile[]> {
   if (!auth.currentUser) {
     return [];
   }
   if (
     !force &&
+    cachedDirectoryFetchedAt > 0 &&
     cachedDirectoryProfiles.length > 0 &&
     Date.now() - cachedDirectoryFetchedAt < DIRECTORY_CACHE_TTL_MS
   ) {
@@ -453,39 +471,86 @@ export async function fetchDiscoverableProfilesCached(force = false): Promise<Ch
   if (isFirestoreQuotaCooldownActive()) {
     return cachedDirectoryProfiles;
   }
-
-  const q = query(
-    collection(db, CHAT_PROFILES_COLLECTION),
-    where('discoverable', '==', true),
-    limit(25)
-  );
-
-  try {
-    const snapshot = await getDocs(q);
-    const list = snapshot.docs.map((d) => d.data() as ChatProfile);
-    list.sort((a, b) => {
-      const aOnline = isProfileOnlineNow(a) ? 1 : 0;
-      const bOnline = isProfileOnlineNow(b) ? 1 : 0;
-      if (aOnline !== bOnline) return bOnline - aOnline;
-      return timestampToMs(b.lastSeenAt) - timestampToMs(a.lastSeenAt);
-    });
-    cachedDirectoryProfiles = list;
-    cachedDirectoryFetchedAt = Date.now();
-    writeLocalCache(DIRECTORY_STORAGE_KEY, {
-      fetchedAt: cachedDirectoryFetchedAt,
-      list: list.slice(0, 25)
-    });
-    return list;
-  } catch (err) {
-    if (isFirestoreQuotaError(err)) {
-      markFirestoreQuotaCooldown();
-      return cachedDirectoryProfiles;
-    }
-    if (isPermissionDeniedError(err)) {
-      handleFirestoreError(err, OperationType.LIST, CHAT_PROFILES_COLLECTION);
-    }
-    throw err;
+  if (!force && inflightDirectoryFetch) {
+    return inflightDirectoryFetch;
   }
+
+  const runFetch = async (): Promise<ChatProfile[]> => {
+    const q = query(
+      collection(db, CHAT_PROFILES_COLLECTION),
+      where('discoverable', '==', true),
+      limit(100)
+    );
+
+    try {
+      const snapshot = await withFirestoreNetworkRecovery(() => getDocs(q));
+      const byUid = new Map<string, ChatProfile>();
+      for (const d of snapshot.docs) {
+        const prof = d.data() as ChatProfile;
+        if (prof?.userId) byUid.set(prof.userId, prof);
+      }
+
+      // Fetch any added contacts that weren't in the top 100 list (silently skipping private/missing ones)
+      const missingContacts = contactUids
+        .filter(
+          uid =>
+            Boolean(uid) &&
+            uid !== auth.currentUser?.uid &&
+            !byUid.has(uid) &&
+            /^[a-zA-Z0-9_-]{1,128}$/.test(uid)
+        )
+        .slice(0, 20);
+
+      if (missingContacts.length > 0) {
+        const contactSnaps = await Promise.allSettled(
+          missingContacts.map(uid => getDoc(doc(db, CHAT_PROFILES_COLLECTION, uid)))
+        );
+        for (const res of contactSnaps) {
+          if (res.status === 'fulfilled' && res.value.exists()) {
+            const prof = res.value.data() as ChatProfile;
+            if (prof?.userId) byUid.set(prof.userId, prof);
+          }
+        }
+      }
+
+      const list = Array.from(byUid.values());
+      list.sort((a, b) => {
+        const aOnline = isProfileOnlineNow(a) ? 1 : 0;
+        const bOnline = isProfileOnlineNow(b) ? 1 : 0;
+        if (aOnline !== bOnline) return bOnline - aOnline;
+        return (
+          Math.max(timestampToMs(b.lastSeenAt), timestampToMs(b.updatedAt)) -
+          Math.max(timestampToMs(a.lastSeenAt), timestampToMs(a.updatedAt))
+        );
+      });
+
+      cachedDirectoryProfiles = list;
+      cachedDirectoryFetchedAt = Date.now();
+      writeLocalCache(DIRECTORY_STORAGE_KEY, {
+        fetchedAt: cachedDirectoryFetchedAt,
+        list: list.slice(0, 50)
+      });
+      return list;
+    } catch (err) {
+      if (isFirestoreQuotaError(err)) {
+        markFirestoreQuotaCooldown();
+        return cachedDirectoryProfiles;
+      }
+      if (isPermissionDeniedError(err)) {
+        handleFirestoreError(err, OperationType.LIST, CHAT_PROFILES_COLLECTION);
+      }
+      throw err;
+    }
+  };
+
+  if (force) {
+    return runFetch();
+  }
+
+  inflightDirectoryFetch = runFetch().finally(() => {
+    inflightDirectoryFetch = null;
+  });
+  return inflightDirectoryFetch;
 }
 
 export function subscribeDiscoverableProfiles(

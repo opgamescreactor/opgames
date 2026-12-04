@@ -1441,9 +1441,14 @@ export const ChessView: React.FC<ChessViewProps> = ({ activeTheme }) => {
   }, [onlineRoomCode]);
 
   useEffect(() => {
-    if (mode === 'online') {
-      void refreshDirectoryProfiles(false);
-    }
+    if (mode !== 'online') return;
+    void refreshDirectoryProfiles(false);
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void refreshDirectoryProfiles(false);
+      }
+    }, 25_000);
+    return () => window.clearInterval(interval);
   }, [mode, refreshDirectoryProfiles]);
 
   const handleGoogleSignInForOnline = async () => {

@@ -17,7 +17,8 @@ import {
   isFirestoreQuotaCooldownActive,
   isFirestoreQuotaError,
   markFirestoreQuotaCooldown,
-  OperationType
+  OperationType,
+  withFirestoreNetworkRecovery
 } from './firebase';
 import { timestampToMs } from './chatService';
 import type { ArcadeGameType } from '../utils/arcadeEngines';
@@ -127,13 +128,13 @@ export async function sendGameInvite(params: {
   }
 
   try {
-    await setDoc(ref, payload);
+    await withFirestoreNetworkRecovery(() => setDoc(ref, payload));
     return inviteId;
   } catch (err) {
     if (isPermissionDeniedError(err)) {
       try {
         await liveUser.getIdToken(true);
-        await setDoc(ref, payload);
+        await withFirestoreNetworkRecovery(() => setDoc(ref, payload));
         return inviteId;
       } catch (retryErr) {
         if (isPermissionDeniedError(retryErr)) {
@@ -160,10 +161,12 @@ export async function respondToGameInvite(
   const ref = doc(db, GAME_INVITES_COLLECTION, inviteId);
 
   try {
-    await updateDoc(ref, {
-      status,
-      updatedAt: serverTimestamp()
-    });
+    await withFirestoreNetworkRecovery(() =>
+      updateDoc(ref, {
+        status,
+        updatedAt: serverTimestamp()
+      })
+    );
   } catch (err) {
     if (isFirestoreQuotaError(err)) {
       markFirestoreQuotaCooldown();

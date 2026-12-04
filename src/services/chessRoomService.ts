@@ -21,7 +21,8 @@ import {
   isFirestoreQuotaError,
   markFirestoreQuotaCooldown,
   OperationType,
-  waitForAuthReady
+  waitForAuthReady,
+  withFirestoreNetworkRecovery
 } from './firebase';
 import { markRememberedLogin, syncInitialProfile } from './cloudSaveService';
 import { syncMyChatProfile } from './chatService';
@@ -658,7 +659,7 @@ export async function createFirestoreChessRoom(params: {
 
     let exists = false;
     try {
-      const snap = await getDoc(roomRef);
+      const snap = await withFirestoreNetworkRecovery(() => getDoc(roomRef));
       exists = snap.exists();
     } catch (err) {
       if (isPermissionDeniedError(err)) {
@@ -666,7 +667,7 @@ export async function createFirestoreChessRoom(params: {
           didRefreshToken = true;
           try {
             await auth.currentUser.getIdToken(true);
-            const retrySnap = await getDoc(roomRef);
+            const retrySnap = await withFirestoreNetworkRecovery(() => getDoc(roomRef));
             exists = retrySnap.exists();
           } catch (retryErr) {
             if (isFirestoreQuotaError(retryErr)) {
@@ -715,7 +716,7 @@ export async function createFirestoreChessRoom(params: {
     };
 
     try {
-      await setDoc(roomRef, payload);
+      await withFirestoreNetworkRecovery(() => setDoc(roomRef, payload));
       return { code, uid };
     } catch (err) {
       if (isPermissionDeniedError(err)) {
@@ -723,7 +724,7 @@ export async function createFirestoreChessRoom(params: {
           didRefreshToken = true;
           try {
             await auth.currentUser.getIdToken(true);
-            await setDoc(roomRef, payload);
+            await withFirestoreNetworkRecovery(() => setDoc(roomRef, payload));
             return { code, uid };
           } catch (retryErr) {
             if (isFirestoreQuotaError(retryErr)) {
@@ -765,7 +766,8 @@ export async function joinFirestoreChessRoom(params: {
   const path = `${CHESS_ROOMS_COLLECTION}/${cleanCode}`;
 
   const executeJoinTransaction = async () => {
-    const finalDoc = await runTransaction(db, async (tx) => {
+    const finalDoc = await withFirestoreNetworkRecovery(() =>
+      runTransaction(db, async (tx) => {
       const snap = await tx.get(roomRef);
       if (!snap.exists()) {
         throw new Error(`Room "${cleanCode}" not found. Check the code or create a new room.`);
@@ -887,7 +889,8 @@ export async function joinFirestoreChessRoom(params: {
           };
       tx.update(roomRef, { ...updateFields, updatedAt: serverTimestamp() });
       return { ...data, ...updateFields } as FirestoreChessRoomDoc;
-    });
+      })
+    );
 
     latestRoomDocCache.set(cleanCode, finalDoc);
 

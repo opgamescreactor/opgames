@@ -126,9 +126,14 @@ export const InviteModal: React.FC<InviteModalProps> = ({
   const myAvatarId = profile?.avatarId || 'melon_classic';
 
   useEffect(() => {
-    if (isOpen && isFirebaseAuthenticated) {
-      void refreshDirectoryProfiles(false);
-    }
+    if (!isOpen || !isFirebaseAuthenticated) return;
+    void refreshDirectoryProfiles(false);
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void refreshDirectoryProfiles(false);
+      }
+    }, 25_000);
+    return () => window.clearInterval(interval);
   }, [isOpen, isFirebaseAuthenticated, refreshDirectoryProfiles]);
 
   const allGameOptions = useMemo<InviteGameOption[]>(() => {

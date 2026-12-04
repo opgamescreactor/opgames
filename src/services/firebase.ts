@@ -15,14 +15,13 @@ import {
   onAuthStateChanged,
   User
 } from 'firebase/auth';
-import { 
+import {
+  enableNetwork,
   getFirestore,
   initializeFirestore,
-  persistentLocalCache,
-  persistentMultipleTabManager,
   Firestore,
-  doc, 
-  getDocFromServer, 
+  doc,
+  getDocFromServer,
   getDoc,
   setDoc,
   collection,
@@ -40,21 +39,12 @@ function createFirestoreInstance(): Firestore {
     return initializeFirestore(
       app,
       {
-        localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }),
-        experimentalForceLongPolling: true
+        experimentalAutoDetectLongPolling: true
       },
       firebaseConfig.firestoreDatabaseId
     );
   } catch {
-    try {
-      return initializeFirestore(
-        app,
-        { experimentalForceLongPolling: true },
-        firebaseConfig.firestoreDatabaseId
-      );
-    } catch {
-      return getFirestore(app, firebaseConfig.firestoreDatabaseId);
-    }
+    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
   }
 }
 
@@ -481,9 +471,56 @@ export function formatFriendlyFirestoreError(
   return raw;
 }
 
+export function isFirestoreNetworkOrOfflineError(err: unknown): boolean {
+  if (!err) return false;
+  const code = String((err as { code?: string } | null)?.code || '').toLowerCase();
+  if (code === 'unavailable' || code === 'deadline-exceeded') return true;
+  const lower = extractFirestoreErrorDetails(err).error.toLowerCase();
+  return (
+    lower.includes('client is offline') ||
+    lower.includes('failed to get document because the client is offline') ||
+    lower.includes('unavailable') ||
+    lower.includes('could not reach cloud firestore backend') ||
+    lower.includes('network-request-failed')
+  );
+}
+
+let inflightNetworkEnable: Promise<void> | null = null;
+
+export async function ensureFirestoreNetwork(): Promise<void> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  if (inflightNetworkEnable) {
+    return inflightNetworkEnable;
+  }
+  inflightNetworkEnable = enableNetwork(db)
+    .catch(() => {})
+    .finally(() => {
+      inflightNetworkEnable = null;
+    });
+  return inflightNetworkEnable;
+}
+
+export async function withFirestoreNetworkRecovery<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (
+      !isFirestoreQuotaError(err) &&
+      !isFirestorePermissionError(err) &&
+      isFirestoreNetworkOrOfflineError(err) &&
+      (typeof navigator === 'undefined' || navigator.onLine !== false)
+    ) {
+      await ensureFirestoreNetwork();
+      await new Promise(resolve => setTimeout(resolve, 300));
+      return await fn();
+    }
+    throw err;
+  }
+}
+
 const SESSION_CONN_FLAG = 'owen_fb_conn_checked_v1';
 
-// Explicit connection check (not auto-executed on mount so idle sessions use zero server reads)
+// Connection check using getDocFromServer per SDK guidelines
 export async function testConnection(): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return false;
@@ -502,15 +539,40 @@ export async function testConnection(): Promise<boolean> {
       markFirestoreQuotaCooldown();
       return false;
     }
-    const code = (error as { code?: string } | null)?.code;
-    const message = error instanceof Error ? error.message : String(error || '');
-    if (code === 'unavailable' || message.includes('the client is offline')) {
-      console.warn('Firestore client is temporarily offline or network restricted.');
-      return false;
+    if (isFirestoreNetworkOrOfflineError(error)) {
+      try {
+        await ensureFirestoreNetwork();
+        await getDocFromServer(doc(db, 'test', 'connection'));
+        try {
+          sessionStorage.setItem(SESSION_CONN_FLAG, '1');
+        } catch {}
+        return true;
+      } catch (retryError) {
+        if (isFirestoreQuotaError(retryError)) {
+          markFirestoreQuotaCooldown();
+          return false;
+        }
+        const message = retryError instanceof Error ? retryError.message : String(retryError || '');
+        if (message.includes('the client is offline')) {
+          console.error('Please check your Firebase configuration.');
+        } else if (isFirestoreNetworkOrOfflineError(retryError)) {
+          console.warn('Firestore client is temporarily offline or network restricted.');
+        } else {
+          try {
+            sessionStorage.setItem(SESSION_CONN_FLAG, '1');
+          } catch {}
+          return true;
+        }
+        return false;
+      }
     }
     try {
       sessionStorage.setItem(SESSION_CONN_FLAG, '1');
     } catch {}
     return true;
   }
+}
+
+if (typeof window !== 'undefined') {
+  void testConnection();
 }

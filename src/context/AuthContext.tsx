@@ -3,6 +3,7 @@ import { User, onAuthStateChanged, signInAnonymously, signOut } from 'firebase/a
 import {
   auth,
   ensureAuthPersistence,
+  ensureFirestoreNetwork,
   waitForAuthReady,
   backupFirebaseAuthSession,
   restoreFirebaseAuthSessionIfNeeded,
@@ -324,7 +325,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return () => unsub();
   }, [user?.uid]);
 
-  // Periodically register & keep public /chatProfiles/{uid} presence live with strict throttling to conserve Firestore quota
+  // Keep public /chatProfiles/{uid} presence reliably live across heartbeats, focus, and network recovery
   useEffect(() => {
     if (!user?.uid || !auth.currentUser || auth.currentUser.uid !== user.uid) {
       return;
@@ -332,43 +333,68 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (banRecord?.active && !isAdminUser(user)) {
       return;
     }
+    let cancelled = false;
     const uid = user.uid;
     const displayName = profile?.displayName || user.displayName || `Player_${uid.slice(0, 5)}`;
     const avatarId = profile?.avatarId || 'melon_classic';
 
-    void syncMyChatProfile({
-      uid,
-      displayName,
-      avatarId,
-      isOnline: true
-    }).catch(() => {});
+    const pushPresence = (force = false) =>
+      syncMyChatProfile({
+        uid,
+        displayName,
+        avatarId,
+        isOnline: true,
+        force
+      })
+        .then((res) => {
+          if (!res && !cancelled && force) {
+            window.setTimeout(() => {
+              if (!cancelled && auth.currentUser?.uid === uid) {
+                void syncMyChatProfile({
+                  uid,
+                  displayName,
+                  avatarId,
+                  isOnline: true,
+                  force: true
+                }).catch(() => {});
+              }
+            }, 6000);
+          }
+        })
+        .catch(() => {});
+
+    void pushPresence(true);
 
     const interval = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
-        void syncMyChatProfile({
-          uid,
-          displayName,
-          avatarId,
-          isOnline: true
-        }).catch(() => {});
+        void pushPresence(false);
       }
-    }, 8 * 60_000);
+    }, 2 * 60_000);
 
     const onVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
-        void syncMyChatProfile({
-          uid,
-          displayName,
-          avatarId,
-          isOnline: true
-        }).catch(() => {});
+        void pushPresence(false);
       }
     };
+    const onFocus = () => {
+      void pushPresence(false);
+    };
+    const onOnline = () => {
+      void ensureFirestoreNetwork().then(() => {
+        if (!cancelled) void pushPresence(true);
+      });
+    };
+
     document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('online', onOnline);
 
     return () => {
+      cancelled = true;
       window.clearInterval(interval);
       document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('online', onOnline);
     };
   }, [user, user?.uid, user?.displayName, profile?.displayName, profile?.avatarId, banRecord?.active]);
 

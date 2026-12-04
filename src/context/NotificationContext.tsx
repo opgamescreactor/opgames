@@ -9,6 +9,7 @@ import React, {
 } from 'react';
 import {
   auth,
+  ensureFirestoreNetwork,
   isFirestoreQuotaError,
   markFirestoreQuotaCooldown
 } from '../services/firebase';
@@ -20,6 +21,7 @@ import {
   UserContact,
   deriveFriendCode,
   fetchDiscoverableProfilesCached,
+  getCachedDirectoryProfiles,
   getDiscoverablePreference,
   isProfileOnlineNow,
   subscribeMyChatThreads,
@@ -179,6 +181,10 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
   });
   const activeSpaceRef = useRef<AppSpaceType>(activeSpace);
   activeSpaceRef.current = activeSpace;
+  const contactsRef = useRef<UserContact[]>(contacts);
+  contactsRef.current = contacts;
+  const firestoreDirectoryRef = useRef<ChatProfile[]>(firestoreDirectory);
+  firestoreDirectoryRef.current = firestoreDirectory;
 
   const audioCtxRef = useRef<AudioContext | null>(null);
   const lastChimeMsRef = useRef<number>(0);
@@ -302,7 +308,10 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
       const aOnline = isProfileOnlineNow(a) ? 1 : 0;
       const bOnline = isProfileOnlineNow(b) ? 1 : 0;
       if (aOnline !== bOnline) return bOnline - aOnline;
-      return timestampToMs(b.lastSeenAt) - timestampToMs(a.lastSeenAt);
+      return (
+        Math.max(timestampToMs(b.lastSeenAt), timestampToMs(b.updatedAt)) -
+        Math.max(timestampToMs(a.lastSeenAt), timestampToMs(a.updatedAt))
+      );
     });
     return list;
   }, [firestoreDirectory, serverDirectory]);
@@ -411,8 +420,11 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
         setServerDirectory([]);
         return [];
       }
+      const contactUids = contactsRef.current.map(c => c.contactUid);
       const [fsList, srvSnapshot] = await Promise.all([
-        fetchDiscoverableProfilesCached(force).catch(() => firestoreDirectory),
+        fetchDiscoverableProfilesCached(force, contactUids).catch(
+          () => firestoreDirectoryRef.current
+        ),
         canUseSameOriginServer()
           ? checkSameOriginServerSupported(false).then((ok) =>
               ok
@@ -435,10 +447,10 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
       }
       return fsList;
     },
-    [isFirebaseReady, myUid, myDisplayName, myAvatarId, firestoreDirectory]
+    [isFirebaseReady, myUid, myDisplayName, myAvatarId]
   );
 
-  // Subscribe to contacts, shared chat threads, group chats, game invites, and fetch cached directory once on sign-in
+  // Subscribe to contacts, shared chat threads, group chats, game invites, and fetch live directory on sign-in
   useEffect(() => {
     if (!isFirebaseReady || !myUid) {
       setContacts([]);
@@ -467,15 +479,73 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
       }
     };
 
-    void fetchDiscoverableProfilesCached(false)
-      .then((list) => {
-        if (!cancelled) setFirestoreDirectory(list);
-      })
-      .catch(handleSubError);
+    const cached = getCachedDirectoryProfiles();
+    if (cached.length > 0) {
+      setFirestoreDirectory(cached);
+    }
+
+    const loadLiveDirectory = (forceFetch: boolean) =>
+      fetchDiscoverableProfilesCached(
+        forceFetch,
+        contactsRef.current.map(c => c.contactUid)
+      )
+        .then((list) => {
+          if (!cancelled) setFirestoreDirectory(list);
+        })
+        .catch((err) => {
+          handleSubError(err);
+          // Retry once shortly after boot in case Firestore was still initializing
+          if (!cancelled && forceFetch) {
+            window.setTimeout(() => {
+              if (!cancelled) {
+                void ensureFirestoreNetwork().then(() =>
+                  fetchDiscoverableProfilesCached(
+                    true,
+                    contactsRef.current.map(c => c.contactUid)
+                  )
+                    .then((list) => {
+                      if (!cancelled) setFirestoreDirectory(list);
+                    })
+                    .catch(handleSubError)
+                );
+              }
+            }, 2500);
+          }
+        });
+
+    void loadLiveDirectory(true);
+
+    const onFocus = () => {
+      if (!cancelled) {
+        void loadLiveDirectory(false);
+      }
+    };
+    const onOnline = () => {
+      if (!cancelled) {
+        void ensureFirestoreNetwork().then(() => {
+          if (!cancelled) void loadLiveDirectory(true);
+        });
+      }
+    };
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('online', onOnline);
 
     const unsubContacts = subscribeMyContacts(
       myUid,
-      list => setContacts(list),
+      (list) => {
+        setContacts(list);
+        const dirUids = new Set(firestoreDirectoryRef.current.map(p => p.userId));
+        if (list.some(c => c.contactUid && !dirUids.has(c.contactUid))) {
+          void fetchDiscoverableProfilesCached(
+            false,
+            list.map(c => c.contactUid)
+          )
+            .then((updated) => {
+              if (!cancelled) setFirestoreDirectory(updated);
+            })
+            .catch(() => {});
+        }
+      },
       handleSubError
     );
 
@@ -505,6 +575,8 @@ export const NotificationProvider: React.FC<NotificationProviderProps> = ({
 
     return () => {
       cancelled = true;
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('online', onOnline);
       unsubContacts();
       unsubThreads();
       unsubGroups();
